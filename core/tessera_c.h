@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define TESSERA_API_VERSION 5
+#define TESSERA_API_VERSION 6
 int tessera_c_api_version(void);
 const char *tessera_c_version(void);
 const char *tessera_c_isa(void);
@@ -57,6 +57,22 @@ int tessera_c_add_many(tessera_query_c *q, int second_input, const int64_t *k, c
                        size_t n);
 size_t tessera_c_next_many(tessera_query_c *q, int64_t *x0, int64_t *x1, int64_t *count, double *sums, size_t cap);
 void tessera_c_set_many_int(tessera_query_c *q, size_t sum, int on);
+void tessera_c_set_many_op(tessera_query_c *q, size_t sum, int op);
+void tessera_c_set_many_combine(tessera_query_c *q, size_t sum, int how);
+void tessera_c_set_many_distinct(tessera_query_c *q, size_t sum, int of);
+void tessera_c_set_many_dict(tessera_query_c *q, size_t sum, tessera_dict_c *d, int of);
+const char *tessera_c_many_str(const tessera_query_c *q, size_t sum, int64_t code, size_t *len);
+void tessera_c_set_many_outer(tessera_query_c *q, int64_t group, uint64_t nulls);
+void tessera_c_set_many_outer_values(tessera_query_c *q, const double *values, const int64_t *ivalues);
+void tessera_c_set_many_row_errors(tessera_query_c *q, int on);
+#define TESSERA_C_ROW_ERROR_MARK 0x8000000000000000ull
+int tessera_c_add_many_null_key(tessera_query_c *q, const int64_t *x, const double *values, const int64_t *ivalues,
+                                const uint64_t *nulls, size_t n);
+#define TESSERA_C_MAX_ROW_FILTERS 4
+void tessera_c_set_many_row_filter(tessera_query_c *q, int op);
+void tessera_c_set_many_row_filters(tessera_query_c *q, const int *ops, size_t nops);
+size_t tessera_c_many_row_filters(const tessera_query_c *q);
+int tessera_c_add_many_filter(tessera_query_c *q, int second_input, const int64_t *f, size_t n);
 int tessera_c_add_many2(tessera_query_c *q, int second_input, const int64_t *k, const int64_t *x, const double *values,
                         const int64_t *ivalues, const uint64_t *nulls, size_t n);
 size_t tessera_c_next_many2(tessera_query_c *q, int64_t *x0, int64_t *x1, int64_t *count, double *sums, int64_t *isums,
@@ -68,6 +84,7 @@ void tessera_c_set_pair_filter(tessera_query_c *q, int (*pass)(void *ctx, int64_
                                int product_bits);
 void tessera_c_set_float_errors(tessera_query_c *q, int on);
 void tessera_c_set_float_accum(tessera_query_c *q, int on);
+void tessera_c_set_many_accum(tessera_query_c *q, size_t sum, int on);
 int tessera_c_float_errors(const tessera_query_c *q);
 #define TESSERA_C_ROW_VALUE_OVERFLOW 0x7ff8000000000001ull
 #define TESSERA_C_ROW_VALUE_UNDERFLOW 0x7ff8000000000002ull
@@ -84,6 +101,7 @@ int tessera_c_general2(const tessera_query_c *q);
 int tessera_c_wide(const tessera_query_c *q);
 size_t tessera_c_next_batch128(tessera_query_c *q, int64_t *x0, int64_t *x1, int64_t *hi, uint64_t *lo, size_t cap);
 int tessera_c_overflow(const tessera_query_c *q, int product_bits, int sum_bits);
+int tessera_c_stat(int op, int64_t n, const int64_t *s, double *value);
 void tessera_c_rewind(tessera_query_c *q);
 void tessera_c_free(tessera_query_c *q);
 

@@ -713,7 +713,7 @@ static double cell_of(const int64_t *a, const int64_t *b, const double *v, size_
 static void test_float_values(void) {
   int64_t a[64], b[64];
   double v[64];
-  const double inf = 1.0 / zero_double, nan_v = inf - inf;
+  const double inf = 1.0 / zero_double;
   {
     int64_t rk[] = {1, 2, 3}, rx[] = {1, 2, 3}, sk[] = {1, 2, 3}, sy[] = {1, 1, 1};
     double rv[] = {5, -1e308, 1}, sv[] = {5, 10, 1};
@@ -1007,6 +1007,402 @@ static void test_null_sums(int pair_op, int threads) {
   tessera_c_free(q);
 }
 
+static int nan_lt(double a, double b) { return isnan(b) ? !isnan(a) : a < b; }
+static int same_double(double a, double b) { return (isnan(a) && isnan(b)) || a == b; }
+static void test_minmax(int pair_op, int threads) {
+  enum { NR = 3000, NS = 2000, NK = 200, NX = 40, NY = 30, M = 5 };
+  static int64_t rk[NR], rx[NR], ri[NR], sk[NS], sy[NS], sj[NS];
+  static double rv[NR], sw[NS];
+  static uint64_t rn[NR], sn[NS];
+  static double rd[NR * M], sd[NS * M];
+  static int64_t rdi[NR * M], sdi[NS * M];
+  memset(rd, 0, sizeof rd);
+  memset(sd, 0, sizeof sd);
+  memset(rdi, 0, sizeof rdi);
+  memset(sdi, 0, sizeof sdi);
+  for (int r = 0; r < NR; r++) {
+    rk[r] = (int64_t)(next_u64() % NK);
+    rx[r] = (int64_t)(next_u64() % NX);
+    if (r < 1000 && rx[r] == 7) rx[r] = 8;
+    rv[r] = next_u64() % 50 == 0 ? NAN : (double)((int)(next_u64() % 9) - 3);
+    ri[r] = (int64_t)(next_u64() % 4294967296ull) - 2147483648ll;
+    const int vnull = r >= 1000 && next_u64() % 4 == 0, inull = r >= 1000 && next_u64() % 5 == 0;
+    rn[r] = (vnull ? 1u | 4u | 8u : 0u) | (inull ? 2u : 0u);
+    if (rx[r] == 7) rn[r] |= 1u | 4u | 8u;
+    rd[r * M + 0] = rd[r * M + 2] = rd[r * M + 3] = rn[r] & 1 ? 0 : rv[r];
+    rdi[r * M + 1] = rn[r] & 2 ? 0 : ri[r];
+    rdi[r * M + 4] = 1;
+  }
+  for (int r = 0; r < NS; r++) {
+    sk[r] = (int64_t)(next_u64() % NK);
+    sy[r] = (int64_t)(next_u64() % NY);
+    sw[r] = (double)(1 + (int)(next_u64() % 4));
+    sj[r] = (int64_t)(next_u64() % 4294967296ull) - 2147483648ll;
+    const int wnull = r < 1500 && next_u64() % 3 == 0, jnull = r < 1500 && next_u64() % 5 == 0;
+    sn[r] = (wnull ? 1u | 4u : 0u) | (jnull ? 16u : 0u);
+    if (sy[r] == 5) sn[r] |= 16u;
+    sd[r * M + 0] = sd[r * M + 2] = sn[r] & 1 ? 0 : sw[r];
+    sdi[r * M + 1] = 1;
+    sd[r * M + 3] = 1;
+    sdi[r * M + 4] = sn[r] & 16 ? 0 : sj[r];
+  }
+  static int64_t cnt[NX][NY], vcnt[NX][NY][M];
+  static double dref[NX][NY][M];
+  static __int128 iref[NX][NY][M];
+  memset(cnt, 0, sizeof cnt);
+  memset(vcnt, 0, sizeof vcnt);
+  memset(dref, 0, sizeof dref);
+  memset(iref, 0, sizeof iref);
+  for (int a = 0; a < NR; a++) {
+    for (int b = 0; b < NS; b++) {
+      if (rk[a] != sk[b]) continue;
+      const int64_t xv = rx[a], yv = sy[b];
+      const int pass = pair_op == 0 ? 1 : pair_op == 1 ? xv < yv : pair_op == 2 ? xv <= yv : pair_op == 3 ? xv > yv
+                       : pair_op == 4 ? xv >= yv : xv != yv;
+      if (!pass) continue;
+      cnt[xv][yv]++;
+      const uint64_t skip = rn[a] | sn[b];
+      for (int m = 0; m < M; m++) {
+        if (skip >> m & 1) continue;
+        const int first = vcnt[xv][yv][m]++ == 0;
+        double *d = &dref[xv][yv][m];
+        __int128 *i = &iref[xv][yv][m];
+        if (m == 0) {
+          const double p = rv[a] * sw[b];
+          if (first || nan_lt(p, *d)) *d = p;
+        } else if (m == 1) {
+          if (first || ri[a] > *i) *i = ri[a];
+        } else if (m == 2) {
+          *d += rv[a] * sw[b];
+        } else if (m == 3) {
+          if (first || nan_lt(*d, rv[a])) *d = rv[a];
+        } else {
+          if (first || sj[b] < *i) *i = sj[b];
+        }
+      }
+    }
+  }
+  int ref_cells = 0;
+  for (int x = 0; x < NX; x++) {
+    for (int y = 0; y < NY; y++) {
+      if (cnt[x][y]) ref_cells++;
+    }
+  }
+  tessera_query_c *q = tessera_c_new_cross(0);
+  tessera_c_set_many(q, M, pair_op);
+  tessera_c_set_many_int(q, 1, 1);
+  tessera_c_set_many_int(q, 4, 1);
+  tessera_c_set_many_op(q, 0, 1);
+  tessera_c_set_many_op(q, 1, 2);
+  tessera_c_set_many_op(q, 3, 2);
+  tessera_c_set_many_op(q, 4, 1);
+  tessera_c_set_many_op(q, 2, 7);
+  CHECK(tessera_c_add_many2(q, 0, rk, rx, rd, rdi, NULL, 1000) == 0, "minmax: add without marks");
+  CHECK(tessera_c_add_many2(q, 0, rk + 1000, rx + 1000, rd + 1000 * M, rdi + 1000 * M, rn + 1000, NR - 1000) == 0,
+        "minmax: add with marks");
+  CHECK(tessera_c_add_many2(q, 1, sk, sy, sd, sdi, sn, 1500) == 0, "minmax: second input with marks");
+  CHECK(tessera_c_add_many2(q, 1, sk + 1500, sy + 1500, sd + 1500 * M, sdi + 1500 * M, sn + 1500, NS - 1500) == 0,
+        "minmax: second input, second batch");
+  char err[256];
+  CHECK(tessera_c_run(q, 0, 1, 0, -1, threads, -1, 0, err, sizeof err) == TESSERA_C_OK, "minmax: run: %s", err);
+  int64_t x0[64], x1[64], count[64], isums[64 * M * 2];
+  double sums[64 * M];
+  uint64_t nulls[64];
+  int got = 0, nulled[M] = {0, 0, 0, 0, 0}, nans = 0;
+  size_t n;
+  while ((n = tessera_c_next_many2(q, x0, x1, count, sums, isums, nulls, 64)) > 0) {
+    for (size_t r = 0; r < n; r++) {
+      const int64_t x = x0[r], y = x1[r];
+      CHECK(x >= 0 && x < NX && y >= 0 && y < NY && cnt[x][y] == count[r], "minmax: cell (%lld, %lld) count %lld",
+            (long long)x, (long long)y, (long long)count[r]);
+      for (int m = 0; m < M; m++) {
+        const int is_null = (int)(nulls[r] >> m & 1);
+        CHECK(is_null == (vcnt[x][y][m] == 0), "minmax op %d: cell (%lld, %lld) value %d NULL %d, valid pairs %lld",
+              pair_op, (long long)x, (long long)y, m, is_null, (long long)vcnt[x][y][m]);
+        nulled[m] += is_null;
+        if (is_null) continue;
+        if (m == 1 || m == 4) {
+          const __int128 v = (__int128)(((unsigned __int128)(uint64_t)isums[2 * (r * M + m) + 1] << 64) |
+                                        (uint64_t)isums[2 * (r * M + m)]);
+          CHECK(v == iref[x][y][m], "minmax op %d: cell (%lld, %lld) integer value %d = %lld, want %lld", pair_op,
+                (long long)x, (long long)y, m, (long long)v, (long long)iref[x][y][m]);
+        } else {
+          CHECK(same_double(sums[r * M + m], dref[x][y][m]), "minmax op %d: cell (%lld, %lld) value %d = %g, want %g",
+                pair_op, (long long)x, (long long)y, m, sums[r * M + m], dref[x][y][m]);
+          nans += m == 3 && isnan(sums[r * M + m]);
+        }
+      }
+      got++;
+    }
+  }
+  CHECK(got == ref_cells, "minmax op %d: %d cells, want %d", pair_op, got, ref_cells);
+  CHECK(pair_op != 0 || (nulled[0] > 0 && nulled[3] > 0 && nulled[4] > 0), "minmax: no NULL cell to check");
+  CHECK(pair_op != 0 || nans > 0, "minmax: no NaN maximum to check");
+  CHECK(tessera_c_many_overflow(q, 1, 64, 64) == 0 && tessera_c_many_overflow(q, 4, 64, 64) == 0,
+        "minmax: overflow flags of values within 32 bits");
+  tessera_c_free(q);
+}
+
+#define RCHECK(c, ...)                                  \
+  do {                                                  \
+    if (!(c)) {                                         \
+      fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
+      fprintf(stderr, __VA_ARGS__);                     \
+      fprintf(stderr, "\n");                           \
+      fails++;                                          \
+      return -2;                                        \
+    }                                                   \
+  } while (0)
+
+static int row_errors_run(int threads, int outer, int row_op, int pair_op, int on, int nsums, const uint64_t *xmark,
+                          const uint64_t *ymark, int null_key_mark, int64_t *pairs) {
+  enum { NA = 6, NB = 5 };
+  const int64_t ak[NA] = {1, 1, 2, 3, 9, 9}, ax[NA] = {0, 1, 2, 3, 4, 5}, af[NA] = {5, 1, 1, 9, 1, 1};
+  const int64_t bk[NB] = {1, 2, 3, 3, 8}, by[NB] = {10, 11, 1, 12, 13}, bf[NB] = {2, 3, 4, 4, 1};
+  double av[NA * 64], bv[NB * 64];
+  int64_t ai[NA * 64], bi[NB * 64];
+  for (int i = 0; i < NA * 64; i++) av[i] = 1, ai[i] = 1;
+  for (int i = 0; i < NB * 64; i++) bv[i] = 2, bi[i] = 2;
+  tessera_query_c *q = tessera_c_new_cross(0);
+  tessera_c_set_many(q, (size_t)nsums, pair_op);
+  tessera_c_set_many_int(q, 0, 1);
+  if (row_op) tessera_c_set_many_row_filter(q, 1);
+  if (outer) tessera_c_set_many_outer(q, -1, 0);
+  if (on) tessera_c_set_many_row_errors(q, 1);
+  RCHECK(tessera_c_add_many2(q, 0, ak, ax, av, ai, xmark, NA) == 0, "row errors: add");
+  if (row_op) RCHECK(tessera_c_add_many_filter(q, 0, af, NA) == 0, "row errors: filter");
+  if (outer) {
+    const int64_t nx = 6, nf = 0;
+    const uint64_t nm = null_key_mark ? TESSERA_C_ROW_ERROR_MARK : 0;
+    RCHECK(tessera_c_add_many_null_key(q, &nx, av, ai, &nm, 1) == 0, "row errors: NULL key");
+    if (row_op) RCHECK(tessera_c_add_many_filter(q, 0, &nf, 1) == 0, "row errors: NULL key filter");
+  }
+  RCHECK(tessera_c_add_many2(q, 1, bk, by, bv, bi, ymark, NB) == 0, "row errors: second input");
+  if (row_op) RCHECK(tessera_c_add_many_filter(q, 1, bf, NB) == 0, "row errors: second filter");
+  char err[256];
+  const int rc = tessera_c_run(q, 0, 1, 0, -1, threads, -1, 0, err, sizeof err);
+  int fe = -1;
+  if (rc == TESSERA_C_OK) {
+    int64_t x0[64], x1[64], count[64], isums[64 * 64 * 2];
+    double sums[64 * 64];
+    uint64_t nulls[64];
+    size_t n;
+    *pairs = 0;
+    while ((n = tessera_c_next_many2(q, x0, x1, count, sums, isums, nulls, 64)) > 0) {
+      for (size_t r = 0; r < n; r++) *pairs += count[r];
+    }
+    fe = tessera_c_float_errors(q);
+  }
+  tessera_c_free(q);
+  return fe;
+}
+
+static void test_row_errors(int threads) {
+  const uint64_t E = TESSERA_C_ROW_ERROR_MARK;
+  uint64_t xm[6] = {0}, ym[5] = {0};
+  int64_t pairs = 0;
+  CHECK(row_errors_run(threads, 0, 0, 0, 1, 1, xm, ym, 0, &pairs) == 0 && pairs == 5, "row errors: none (%lld)",
+        (long long)pairs);
+  xm[4] = E;
+  CHECK(row_errors_run(threads, 0, 0, 0, 1, 1, xm, ym, 0, &pairs) == 0 && pairs == 5, "row errors: unjoined row");
+  ym[4] = E;
+  CHECK(row_errors_run(threads, 0, 0, 0, 1, 1, xm, ym, 0, &pairs) == 0, "row errors: unjoined rows of both inputs");
+  xm[2] = E;
+  CHECK(row_errors_run(threads, 0, 0, 0, 1, 1, xm, ym, 0, &pairs) == 4, "row errors: joined row of the first input");
+  CHECK(row_errors_run(threads, 0, 0, 0, 0, 1, xm, ym, 0, &pairs) == 0 && pairs == 5, "row errors: off ignores the mark");
+  CHECK(row_errors_run(threads, 0, 0, 0, 1, 63, xm, ym, 0, &pairs) == 4, "row errors: 63 sums");
+  CHECK(row_errors_run(threads, 0, 0, 0, 1, 64, xm, ym, 0, &pairs) == -1, "row errors: 64 sums must fail");
+  xm[2] = 0;
+  ym[1] = E;
+  CHECK(row_errors_run(threads, 0, 0, 0, 1, 1, xm, ym, 0, &pairs) == 4, "row errors: joined row of the second input");
+  ym[1] = 0;
+  CHECK(row_errors_run(threads, 0, 1, 0, 1, 1, xm, ym, 0, &pairs) == 0 && pairs == 2, "row errors: row filter (%lld)",
+        (long long)pairs);
+  xm[0] = xm[3] = E;
+  CHECK(row_errors_run(threads, 0, 1, 0, 1, 1, xm, ym, 0, &pairs) == 0, "row errors: marked rows the filter drops");
+  ym[2] = E;
+  CHECK(row_errors_run(threads, 0, 1, 0, 1, 1, xm, ym, 0, &pairs) == 0, "row errors: marked partners the filter drops");
+  xm[1] = E;
+  CHECK(row_errors_run(threads, 0, 1, 0, 1, 1, xm, ym, 0, &pairs) == 4, "row errors: marked row through the filter");
+  xm[0] = xm[1] = xm[3] = 0;
+  ym[2] = 0;
+  ym[2] = E;
+  CHECK(row_errors_run(threads, 0, 0, 1, 1, 1, xm, ym, 0, &pairs) == 0 && pairs == 4, "row errors: pair op drops it");
+  ym[2] = 0;
+  ym[3] = E;
+  CHECK(row_errors_run(threads, 0, 0, 1, 1, 1, xm, ym, 0, &pairs) == 4, "row errors: pair op keeps it");
+  ym[3] = 0;
+  CHECK(row_errors_run(threads, 1, 0, 0, 1, 1, xm, ym, 0, &pairs) == 4, "row errors: outer row of a marked row");
+  xm[4] = 0;
+  CHECK(row_errors_run(threads, 1, 0, 0, 1, 1, xm, ym, 0, &pairs) == 0 && pairs == 8, "row errors: outer, no mark (%lld)",
+        (long long)pairs);
+  CHECK(row_errors_run(threads, 1, 0, 0, 1, 1, xm, ym, 1, &pairs) == 4, "row errors: outer, marked NULL key");
+  xm[0] = E;
+  CHECK(row_errors_run(threads, 1, 1, 0, 1, 1, xm, ym, 0, &pairs) == 4, "row errors: outer row after the filter");
+  xm[0] = 0;
+  ym[2] = ym[3] = E;
+  CHECK(row_errors_run(threads, 1, 1, 0, 1, 1, xm, ym, 0, &pairs) == 0, "row errors: outer, partners the filter drops");
+}
+
+static void test_outer(int kind, int threads, int vals) {
+  enum { NR = 4000, NS = 1500, NK = 300, NX = 30, NY = 20, M = 4 };
+  static int64_t rk[NR], rx[NR], ri[NR], sk[NS], sy[NS], si[NS], sj[NS];
+  static double rv[NR], sw[NS];
+  static uint64_t rn[NR], sn[NS];
+  static double rd[NR * M], sd[NS * M];
+  static int64_t rdi[NR * M], sdi[NS * M];
+  enum { NKN = 300 };
+  const int64_t mult = kind == 2 || kind == 3 ? 1000000007ll : 1;
+  const int64_t group = kind == 0 ? -7 : kind == 1 ? 5 : kind == 2 ? 3 * mult : kind == 3 ? 12345 : 0;
+  const int outer_at = kind == 1 ? 5 : kind == 2 ? 3 : NY;
+  const int ns = kind == 4 ? 0 : NS;
+  memset(rd, 0, sizeof rd);
+  memset(sd, 0, sizeof sd);
+  memset(rdi, 0, sizeof rdi);
+  memset(sdi, 0, sizeof sdi);
+  for (int r = 0; r < NR; r++) {
+    rk[r] = (int64_t)(next_u64() % (NK + NK / 2));
+    if (r % 97 == 0) rk[r] = 1000000000000ll + r;
+    rx[r] = (int64_t)(next_u64() % NX);
+    rv[r] = (double)((int)(next_u64() % 9) - 3);
+    ri[r] = (int64_t)(next_u64() % 2001) - 1000;
+    rn[r] = r >= 2000 && next_u64() % 6 == 0 ? 2u : 0u;
+    rd[r * M + 0] = rd[r * M + 3] = rv[r];
+    rdi[r * M + 1] = rn[r] & 2 ? 0 : ri[r];
+    rdi[r * M + 2] = 1;
+  }
+  for (int r = 0; r < NS; r++) {
+    sk[r] = (int64_t)(next_u64() % NK);
+    if (sk[r] % 5 == 0) sk[r]++;
+    si[r] = (int64_t)(next_u64() % NY);
+    sy[r] = si[r] * mult;
+    sw[r] = (double)(1 + (int)(next_u64() % 4));
+    sj[r] = (int64_t)(next_u64() % 100001) - 50000;
+    sn[r] = next_u64() % 7 == 0 ? 4u : 0u;
+    sd[r * M + 0] = sw[r];
+    sdi[r * M + 1] = 1;
+    sdi[r * M + 2] = sn[r] & 4 ? 0 : sj[r];
+    sd[r * M + 3] = 1;
+  }
+  static int64_t cnt[NX][NY + 1], vcnt[NX][NY + 1][M];
+  static double dref[NX][NY + 1][M];
+  static __int128 iref[NX][NY + 1][M];
+  memset(cnt, 0, sizeof cnt);
+  memset(vcnt, 0, sizeof vcnt);
+  memset(dref, 0, sizeof dref);
+  memset(iref, 0, sizeof iref);
+  int unmatched = 0;
+  for (int a = 0; a < NR; a++) {
+    int joined = 0;
+    for (int b = 0; b <= ns; b++) {
+      const int pad = b == ns;
+      if (pad ? joined : a >= NR - NKN || rk[a] != sk[b]) continue;
+      joined = 1;
+      unmatched += pad;
+      const int64_t xv = rx[a], yv = pad ? outer_at : si[b];
+      cnt[xv][yv]++;
+      const uint64_t skip = rn[a] | (pad ? (vals ? 0u : 1u | 4u) : sn[b]);
+      for (int m = 0; m < M; m++) {
+        if (skip >> m & 1) continue;
+        const int first = vcnt[xv][yv][m]++ == 0;
+        double *d = &dref[xv][yv][m];
+        __int128 *i = &iref[xv][yv][m];
+        if (m == 0) {
+          *d += rv[a] * (pad ? 0.5 : sw[b]);
+        } else if (m == 1) {
+          *i += ri[a];
+        } else if (m == 2) {
+          const int64_t j = pad ? -60000 : sj[b];
+          if (first || j < *i) *i = j;
+        } else {
+          if (first || *d < rv[a]) *d = rv[a];
+        }
+      }
+    }
+  }
+  int ref_cells = 0, outer_cells = 0;
+  for (int x = 0; x < NX; x++) {
+    for (int y = 0; y <= NY; y++) {
+      if (cnt[x][y]) ref_cells++;
+      if (cnt[x][y] && y == outer_at) outer_cells++;
+    }
+  }
+  CHECK(unmatched > 0 && outer_cells > 0, "outer %d: no unmatched row to check", kind);
+  tessera_query_c *q = tessera_c_new_cross(0);
+  tessera_c_set_many(q, M, 0);
+  tessera_c_set_many_int(q, 1, 1);
+  tessera_c_set_many_int(q, 2, 1);
+  tessera_c_set_many_op(q, 2, 1);
+  tessera_c_set_many_op(q, 3, 2);
+  tessera_c_set_many_outer(q, group, vals ? 0u : 1u | 4u);
+  if (vals) {
+    const double ov[M] = {0.5, 1, 1, 1};
+    const int64_t oiv[M] = {1, 1, -60000, 1};
+    tessera_c_set_many_outer_values(q, ov, oiv);
+  }
+  CHECK(tessera_c_add_many2(q, 0, rk, rx, rd, rdi, NULL, 2000) == 0, "outer: add without marks");
+  CHECK(tessera_c_add_many2(q, 0, rk + 2000, rx + 2000, rd + 2000 * M, rdi + 2000 * M, rn + 2000, 1000) == 0,
+        "outer: add with marks");
+  const int at = NR - NKN, half = kind == 3 ? NKN : NKN / 2;
+  CHECK(tessera_c_add_many_null_key(q, rx + at, rd + at * M, rdi + at * M, rn + at, half) == 0, "outer: NULL keys");
+  CHECK(tessera_c_add_many2(q, 0, rk + 3000, rx + 3000, rd + 3000 * M, rdi + 3000 * M, rn + 3000, at - 3000) == 0,
+        "outer: add after the NULL keys");
+  if (half < NKN) {
+    CHECK(tessera_c_add_many_null_key(q, rx + at + half, rd + (at + half) * M, rdi + (at + half) * M, rn + at + half,
+                                      NKN - half) == 0,
+          "outer: NULL keys, second batch");
+  }
+  if (ns) CHECK(tessera_c_add_many2(q, 1, sk, sy, sd, sdi, sn, NS) == 0, "outer: second input");
+  char err[256];
+  CHECK(tessera_c_run(q, 0, 1, 0, -1, threads, -1, 0, err, sizeof err) == TESSERA_C_OK, "outer %d: run: %s", kind, err);
+  int64_t x0[64], x1[64], count[64], isums[64 * M * 2];
+  double sums[64 * M];
+  uint64_t nulls[64];
+  int got = 0, got_outer = 0;
+  size_t n;
+  while ((n = tessera_c_next_many2(q, x0, x1, count, sums, isums, nulls, 64)) > 0) {
+    for (size_t r = 0; r < n; r++) {
+      const int64_t x = x0[r], y = x1[r] == group ? outer_at : x1[r] / mult;
+      const int in_range = x >= 0 && x < NX && y >= 0 && y <= NY && (x1[r] == group || x1[r] == y * mult);
+      CHECK(in_range && cnt[x][y] == count[r], "outer %d: cell (%lld, %lld) count %lld", kind, (long long)x0[r],
+            (long long)x1[r], (long long)count[r]);
+      if (!in_range) continue;
+      got_outer += y == outer_at;
+      for (int m = 0; m < M; m++) {
+        const int is_null = (int)(nulls[r] >> m & 1);
+        CHECK(is_null == (vcnt[x][y][m] == 0), "outer %d: cell (%lld, %lld) value %d NULL %d, valid pairs %lld", kind,
+              (long long)x0[r], (long long)x1[r], m, is_null, (long long)vcnt[x][y][m]);
+        if (is_null) continue;
+        if (m == 1 || m == 2) {
+          const __int128 v = (__int128)(((unsigned __int128)(uint64_t)isums[2 * (r * M + m) + 1] << 64) |
+                                        (uint64_t)isums[2 * (r * M + m)]);
+          CHECK(v == iref[x][y][m], "outer %d: cell (%lld, %lld) integer value %d = %lld, want %lld", kind,
+                (long long)x0[r], (long long)x1[r], m, (long long)v, (long long)iref[x][y][m]);
+        } else {
+          CHECK(sums[r * M + m] == dref[x][y][m], "outer %d: cell (%lld, %lld) value %d = %g, want %g", kind,
+                (long long)x0[r], (long long)x1[r], m, sums[r * M + m], dref[x][y][m]);
+        }
+      }
+      got++;
+    }
+  }
+  CHECK(got == ref_cells && got_outer == outer_cells, "outer %d: %d cells (%d of the outer group), want %d (%d)", kind,
+        got, got_outer, ref_cells, outer_cells);
+  tessera_c_free(q);
+  if (kind == 0 && !vals) {
+    q = tessera_c_new_cross(0);
+    tessera_c_set_many(q, M, 1);
+    tessera_c_set_many_int(q, 1, 1);
+    tessera_c_set_many_int(q, 2, 1);
+    tessera_c_set_many_outer(q, group, 1u | 4u);
+    tessera_c_add_many2(q, 0, rk, rx, rd, rdi, NULL, 100);
+    tessera_c_add_many2(q, 1, sk, sy, sd, sdi, sn, 100);
+    CHECK(tessera_c_run(q, 0, 1, 0, -1, threads, -1, 0, err, sizeof err) != TESSERA_C_OK,
+          "outer: a run with a pair filter must fail");
+    tessera_c_free(q);
+  }
+}
+
 static void test_null_float_errors(void) {
   union { uint64_t u; double d; } over;
   over.u = TESSERA_C_ROW_VALUE_OVERFLOW;
@@ -1031,6 +1427,35 @@ static void test_null_float_errors(void) {
     for (size_t r = 0; r < n; r++) nulled += x0[r] == 1 && nulls[r] == 1;
     CHECK(n == 2 && nulled == (c == 1 || c == 2 || c == 4 ? 1 : 0), "null float errors: case %d: %zu rows, %d NULL", c, n,
           nulled);
+    tessera_c_free(q);
+  }
+}
+
+static void test_many_accum(int threads) {
+  int64_t rk[] = {1, 1, 2}, rx[] = {1, 1, 2}, sk[] = {1, 2}, sy[] = {1, 1};
+  const double rv[] = {1e200, -1e200, 1e200}, sv[] = {1, 1};
+  for (int c = 0; c < 4; c++) {
+    tessera_query_c *q = tessera_c_new_cross(0);
+    tessera_c_set_many(q, 1, 0);
+    if (c != 2) tessera_c_set_float_errors(q, 1);
+    if (c != 1) tessera_c_set_many_accum(q, 0, 1);
+    if (c == 3) tessera_c_set_many_op(q, 0, 2);
+    tessera_c_add_many2(q, 0, rk, rx, rv, NULL, NULL, 3);
+    tessera_c_add_many2(q, 1, sk, sy, sv, NULL, NULL, 2);
+    char err[256];
+    const int rc = tessera_c_run(q, 0, 1, 0, -1, threads, -1, 0, err, sizeof err);
+    if (c == 3) {
+      CHECK(rc != TESSERA_C_OK, "many accum: a maximum must fail");
+    } else {
+      CHECK(rc == TESSERA_C_OK, "many accum: case %d: %s", c, err);
+      CHECK(tessera_c_float_errors(q) == (c == 0 ? 1 : 0), "many accum: case %d reported %d", c, tessera_c_float_errors(q));
+      int64_t x0[4], x1[4], count[4];
+      double sums[4];
+      const size_t n = tessera_c_next_many(q, x0, x1, count, sums, 4);
+      int good = n == 2;
+      for (size_t r = 0; r < n && good; r++) good = x0[r] == 1 ? count[r] == 2 && sums[r] == 0 : count[r] == 1 && sums[r] == 1e200;
+      CHECK(good, "many accum: case %d: cells", c);
+    }
     tessera_c_free(q);
   }
 }
@@ -1101,6 +1526,699 @@ static void test_many_edges(void) {
   }
 }
 
+static void test_row_filter(int op, int op2, int outer, int threads) {
+  enum { NR = 3000, NS = 1200, NK = 200, NX = 25, NY = 16, M = 3, NKN = 150 };
+  static int64_t rk[NR], rx[NR], ri[NR], rf[NR], rg[NR], sk[NS], sy[NS], sj[NS], sf[NS], sg[NS];
+  static int64_t rfg[NR * 2], sfg[NS * 2];
+  static double rv[NR], sw[NS];
+  static double rd[NR * M], sd[NS * M];
+  static int64_t rdi[NR * M], sdi[NS * M];
+  const int64_t group = -3;
+  const int nkn = outer ? NKN : 0;
+  memset(rd, 0, sizeof rd);
+  memset(sd, 0, sizeof sd);
+  memset(rdi, 0, sizeof rdi);
+  memset(sdi, 0, sizeof sdi);
+  for (int r = 0; r < NR; r++) {
+    rk[r] = (int64_t)(next_u64() % (NK + NK / 4));
+    rx[r] = (int64_t)(next_u64() % NX);
+    rv[r] = (double)((int)(next_u64() % 7) - 2);
+    ri[r] = (int64_t)(next_u64() % 1001) - 500;
+    rf[r] = (int64_t)(next_u64() % 9) - 4;
+    if (r % 41 == 0) rf[r] = r % 82 ? INT64_MAX : INT64_MIN;
+    rg[r] = (int64_t)(next_u64() % 5) - 2;
+    rd[r * M + 0] = rv[r];
+    rdi[r * M + 1] = ri[r];
+    rdi[r * M + 2] = 1;
+  }
+  for (int r = 0; r < NS; r++) {
+    sk[r] = (int64_t)(next_u64() % NK);
+    sy[r] = (int64_t)(next_u64() % NY);
+    sw[r] = (double)(1 + (int)(next_u64() % 3));
+    sj[r] = (int64_t)(next_u64() % 20001) - 10000;
+    sf[r] = (int64_t)(next_u64() % 9) - 4;
+    if (r % 53 == 0) sf[r] = r % 106 ? INT64_MAX : INT64_MIN;
+    sg[r] = (int64_t)(next_u64() % 5) - 2;
+    sd[r * M + 0] = sw[r];
+    sdi[r * M + 1] = 1;
+    sdi[r * M + 2] = sj[r];
+  }
+  static int64_t cnt[NX][NY + 1], vcnt[NX][NY + 1][M];
+  static double dref[NX][NY + 1];
+  static __int128 iref[NX][NY + 1][M];
+  memset(cnt, 0, sizeof cnt);
+  memset(vcnt, 0, sizeof vcnt);
+  memset(dref, 0, sizeof dref);
+  memset(iref, 0, sizeof iref);
+  int failed_all = 0, passed = 0, dropped = 0;
+  for (int a = 0; a < NR; a++) {
+    int joined = 0, key_rows = 0;
+    for (int b = 0; b <= NS; b++) {
+      const int pad = b == NS;
+      if (pad) {
+        if (!outer || joined) continue;
+        failed_all += key_rows > 0;
+      } else {
+        if (a >= NR - nkn || rk[a] != sk[b]) continue;
+        key_rows++;
+        const int pass = op == 1 ? rf[a] < sf[b] : op == 2 ? rf[a] <= sf[b] : op == 3 ? rf[a] > sf[b]
+                         : op == 4 ? rf[a] >= sf[b] : rf[a] != sf[b];
+        const int pass2 = op2 == 0 ? 1 : op2 == 1 ? rg[a] < sg[b] : op2 == 2 ? rg[a] <= sg[b] : op2 == 3 ? rg[a] > sg[b]
+                          : op2 == 4 ? rg[a] >= sg[b] : rg[a] != sg[b];
+        if (!pass || !pass2) {
+          dropped++;
+          continue;
+        }
+        passed++;
+      }
+      joined = 1;
+      const int64_t xv = rx[a], yv = pad ? NY : sy[b];
+      cnt[xv][yv]++;
+      for (int m = 0; m < M; m++) {
+        if (pad && m != 1) continue;
+        const int first = vcnt[xv][yv][m]++ == 0;
+        if (m == 0) {
+          dref[xv][yv] += rv[a] * sw[b];
+        } else if (m == 1) {
+          iref[xv][yv][m] += ri[a];
+        } else if (first || sj[b] < iref[xv][yv][m]) {
+          iref[xv][yv][m] = sj[b];
+        }
+      }
+    }
+  }
+  CHECK(passed > 0 && dropped > 0 && (!outer || failed_all > 0), "row filter %d %d: %d pairs pass, %d fail, %d rows fail all",
+        op, op2, passed, dropped, failed_all);
+  const int nf = op2 ? 2 : 1;
+  for (int r = 0; r < NR; r++) {
+    rfg[r * nf] = rf[r];
+    if (op2) rfg[r * nf + 1] = rg[r];
+  }
+  for (int r = 0; r < NS; r++) {
+    sfg[r * nf] = sf[r];
+    if (op2) sfg[r * nf + 1] = sg[r];
+  }
+  const int ops2[2] = {op, op2};
+  int ref_cells = 0;
+  for (int x = 0; x < NX; x++) {
+    for (int y = 0; y <= NY; y++) {
+      ref_cells += cnt[x][y] != 0;
+    }
+  }
+  tessera_query_c *q = tessera_c_new_cross(0);
+  tessera_c_set_many(q, M, 0);
+  tessera_c_set_many_int(q, 1, 1);
+  tessera_c_set_many_int(q, 2, 1);
+  tessera_c_set_many_op(q, 2, 1);
+  if (op2) {
+    tessera_c_set_many_row_filters(q, ops2, 2);
+  } else {
+    tessera_c_set_many_row_filter(q, op);
+  }
+  CHECK(tessera_c_many_row_filters(q) == (size_t)nf, "row filter %d %d: %zu filters set", op, op2,
+        tessera_c_many_row_filters(q));
+  if (outer) tessera_c_set_many_outer(q, group, 1u | 4u);
+  const int at = NR - nkn;
+  CHECK(tessera_c_add_many2(q, 0, rk, rx, rd, rdi, NULL, 1000) == 0 && tessera_c_add_many_filter(q, 0, rfg, 1000) == 0,
+        "row filter: first batch");
+  if (outer) {
+    CHECK(tessera_c_add_many_null_key(q, rx + at, rd + at * M, rdi + at * M, NULL, NKN) == 0 &&
+            tessera_c_add_many_filter(q, 0, rfg + at * nf, NKN) == 0,
+          "row filter: NULL keys");
+  }
+  CHECK(tessera_c_add_many2(q, 0, rk + 1000, rx + 1000, rd + 1000 * M, rdi + 1000 * M, NULL, at - 1000) == 0 &&
+          tessera_c_add_many_filter(q, 0, rfg + 1000 * nf, at - 1000) == 0,
+        "row filter: second batch");
+  CHECK(tessera_c_add_many_filter(q, 0, rfg, 1) != 0, "row filter: values without rows must fail");
+  CHECK(tessera_c_add_many2(q, 1, sk, sy, sd, sdi, NULL, NS) == 0 && tessera_c_add_many_filter(q, 1, sfg, NS) == 0,
+        "row filter: second input");
+  char err[256];
+  CHECK(tessera_c_run(q, 0, 1, 0, -1, threads, -1, 0, err, sizeof err) == TESSERA_C_OK, "row filter %d: run: %s", op, err);
+  int64_t x0[64], x1[64], count[64], isums[64 * M * 2];
+  double sums[64 * M];
+  uint64_t nulls[64];
+  int got = 0;
+  size_t n;
+  while ((n = tessera_c_next_many2(q, x0, x1, count, sums, isums, nulls, 64)) > 0) {
+    for (size_t r = 0; r < n; r++) {
+      const int64_t x = x0[r], y = x1[r] == group ? NY : x1[r];
+      const int in_range = x >= 0 && x < NX && y >= 0 && y <= NY;
+      CHECK(in_range && cnt[x][y] == count[r], "row filter %d (outer %d): cell (%lld, %lld) count %lld", op, outer,
+            (long long)x0[r], (long long)x1[r], (long long)count[r]);
+      if (!in_range) continue;
+      got++;
+      for (int m = 0; m < M; m++) {
+        const int is_null = (int)(nulls[r] >> m & 1);
+        CHECK(is_null == (vcnt[x][y][m] == 0), "row filter %d (outer %d): cell (%lld, %lld) value %d NULL %d", op, outer,
+              (long long)x0[r], (long long)x1[r], m, is_null);
+        if (is_null) continue;
+        if (m == 0) {
+          CHECK(sums[r * M] == dref[x][y], "row filter %d: cell (%lld, %lld) sum %g, want %g", op, (long long)x0[r],
+                (long long)x1[r], sums[r * M], dref[x][y]);
+        } else {
+          const __int128 v = (__int128)(((unsigned __int128)(uint64_t)isums[2 * (r * M + m) + 1] << 64) |
+                                        (uint64_t)isums[2 * (r * M + m)]);
+          CHECK(v == iref[x][y][m], "row filter %d (outer %d): cell (%lld, %lld) integer value %d = %lld, want %lld", op,
+                outer, (long long)x0[r], (long long)x1[r], m, (long long)v, (long long)iref[x][y][m]);
+        }
+      }
+    }
+  }
+  CHECK(got == ref_cells, "row filter %d (outer %d): %d cells, want %d", op, outer, got, ref_cells);
+  tessera_c_free(q);
+  q = tessera_c_new_cross(0);
+  tessera_c_set_many(q, M, 0);
+  tessera_c_set_many_int(q, 1, 1);
+  tessera_c_set_many_int(q, 2, 1);
+  tessera_c_set_many_row_filter(q, op);
+  tessera_c_add_many2(q, 0, rk, rx, rd, rdi, NULL, 100);
+  tessera_c_add_many2(q, 1, sk, sy, sd, sdi, NULL, 100);
+  tessera_c_add_many_filter(q, 1, sf, 100);
+  CHECK(tessera_c_run(q, 0, 1, 0, -1, threads, -1, 0, err, sizeof err) != TESSERA_C_OK,
+        "row filter: a run without the first input's values must fail");
+  tessera_c_free(q);
+}
+
+static void test_combine(int row_op, int outer, int sums_only, int threads) {
+  enum { NR = 2500, NS = 1100, NK = 180, NX = 20, NY = 14, M = 7 };
+  static int64_t rk[NR], rx[NR], ri[NR], rf[NR], sk[NS], sy[NS], sj[NS], sf[NS];
+  static double rv[NR], sw[NS];
+  static uint64_t rn[NR], sn[NS];
+  static double rd[NR * M], sd[NS * M];
+  static int64_t rdi[NR * M], sdi[NS * M];
+  static const int how[M] = {1, 1, 2, 0, 2, 3, 1}, ops[M] = {0, 1, 2, 0, 0, 1, 2}, is_int[M] = {0, 0, 0, 0, 1, 1, 1};
+  int op[M];
+  for (int m = 0; m < M; m++) op[m] = sums_only ? 0 : ops[m];
+  const int64_t group = -9;
+  memset(rd, 0, sizeof rd);
+  memset(sd, 0, sizeof sd);
+  memset(rdi, 0, sizeof rdi);
+  memset(sdi, 0, sizeof sdi);
+  for (int r = 0; r < NR; r++) {
+    rk[r] = (int64_t)(next_u64() % (NK + NK / 5));
+    rx[r] = (int64_t)(next_u64() % NX);
+    rv[r] = (double)((int)(next_u64() % 41) - 20) * 0.25;
+    ri[r] = (int64_t)(next_u64() % 4001) - 2000;
+    if (r % 97 == 0) ri[r] = r % 194 ? INT64_MAX : INT64_MIN;
+    rf[r] = (int64_t)(next_u64() % 7);
+    rn[r] = next_u64() % 9 == 0 ? (uint64_t)(1u << (next_u64() % M)) : 0u;
+    for (int m = 0; m < M; m++) {
+      const int null = (int)(rn[r] >> m & 1);
+      if (is_int[m]) rdi[r * M + m] = null ? 0 : ri[r];
+      else rd[r * M + m] = null ? 0 : rv[r];
+    }
+  }
+  for (int r = 0; r < NS; r++) {
+    sk[r] = (int64_t)(next_u64() % NK);
+    sy[r] = (int64_t)(next_u64() % NY);
+    sw[r] = (double)((int)(next_u64() % 31) - 15) * 0.5;
+    sj[r] = (int64_t)(next_u64() % 6001) - 3000;
+    if (r % 89 == 0) sj[r] = r % 178 ? INT64_MAX : INT64_MIN;
+    sf[r] = (int64_t)(next_u64() % 7);
+    sn[r] = next_u64() % 8 == 0 ? (uint64_t)(1u << (next_u64() % M)) : 0u;
+    for (int m = 0; m < M; m++) {
+      const int null = (int)(sn[r] >> m & 1);
+      if (is_int[m]) sdi[r * M + m] = null ? 0 : sj[r];
+      else sd[r * M + m] = null ? 0 : sw[r];
+    }
+  }
+  static int64_t cnt[NX][NY + 1], vcnt[NX][NY + 1][M];
+  static double dref[NX][NY + 1][M];
+  static __int128 iref[NX][NY + 1][M];
+  memset(cnt, 0, sizeof cnt);
+  memset(vcnt, 0, sizeof vcnt);
+  memset(dref, 0, sizeof dref);
+  memset(iref, 0, sizeof iref);
+  int padded = 0;
+  for (int a = 0; a < NR; a++) {
+    int joined = 0;
+    for (int b = 0; b <= NS; b++) {
+      const int pad = b == NS;
+      if (pad) {
+        if (!outer || joined) continue;
+        padded++;
+      } else if (rk[a] != sk[b] || (row_op && !(rf[a] < sf[b]))) {
+        continue;
+      }
+      joined = 1;
+      const int64_t xv = rx[a], yv = pad ? NY : sy[b];
+      cnt[xv][yv]++;
+      for (int m = 0; m < M; m++) {
+        if (pad || ((rn[a] | sn[b]) >> m & 1)) continue;
+        const int first = vcnt[xv][yv][m]++ == 0;
+        if (is_int[m]) {
+          const __int128 x = ri[a], y = sj[b];
+          const __int128 v = how[m] == 1 ? x + y : how[m] == 2 ? x - y : y - x;
+          __int128 *c = &iref[xv][yv][m];
+          if (op[m] == 0) *c += v;
+          else if (first || (op[m] == 1 ? v < *c : v > *c)) *c = v;
+        } else {
+          const double x = rv[a], y = sw[b];
+          const double v = how[m] == 0 ? x * y : how[m] == 1 ? x + y : x - y;
+          double *c = &dref[xv][yv][m];
+          if (op[m] == 0) *c += v;
+          else if (first || (op[m] == 1 ? v < *c : v > *c)) *c = v;
+        }
+      }
+    }
+  }
+  CHECK(!outer || padded > 0, "combine: no row for the outer group");
+  int ref_cells = 0;
+  for (int x = 0; x < NX; x++) {
+    for (int y = 0; y <= NY; y++) ref_cells += cnt[x][y] != 0;
+  }
+  tessera_query_c *q = tessera_c_new_cross(0);
+  tessera_c_set_many(q, M, 0);
+  for (int m = 0; m < M; m++) {
+    if (is_int[m]) tessera_c_set_many_int(q, m, 1);
+    tessera_c_set_many_op(q, m, op[m]);
+    tessera_c_set_many_combine(q, m, how[m]);
+  }
+  if (row_op) tessera_c_set_many_row_filter(q, 1);
+  if (outer) tessera_c_set_many_outer(q, group, (1u << M) - 1);
+  CHECK(tessera_c_add_many2(q, 0, rk, rx, rd, rdi, rn, NR) == 0 && (!row_op || tessera_c_add_many_filter(q, 0, rf, NR) == 0),
+        "combine: first input");
+  CHECK(tessera_c_add_many2(q, 1, sk, sy, sd, sdi, sn, NS) == 0 && (!row_op || tessera_c_add_many_filter(q, 1, sf, NS) == 0),
+        "combine: second input");
+  char err[256];
+  CHECK(tessera_c_run(q, 0, 1, 0, -1, threads, -1, 0, err, sizeof err) == TESSERA_C_OK, "combine: run: %s", err);
+  int64_t x0[64], x1[64], count[64], isums[64 * M * 2];
+  double sums[64 * M];
+  uint64_t nulls[64];
+  int got = 0;
+  size_t n;
+  while ((n = tessera_c_next_many2(q, x0, x1, count, sums, isums, nulls, 64)) > 0) {
+    for (size_t r = 0; r < n; r++) {
+      const int64_t x = x0[r], y = x1[r] == group ? NY : x1[r];
+      const int in_range = x >= 0 && x < NX && y >= 0 && y <= NY;
+      CHECK(in_range && cnt[x][y] == count[r], "combine (%d, %d): cell (%lld, %lld) count %lld", row_op, outer,
+            (long long)x0[r], (long long)x1[r], (long long)count[r]);
+      if (!in_range) continue;
+      got++;
+      for (int m = 0; m < M; m++) {
+        const int is_null = (int)(nulls[r] >> m & 1);
+        CHECK(is_null == (vcnt[x][y][m] == 0), "combine (%d, %d): cell (%lld, %lld) value %d NULL %d", row_op, outer,
+              (long long)x0[r], (long long)x1[r], m, is_null);
+        if (is_null) continue;
+        if (is_int[m]) {
+          const __int128 v = (__int128)(((unsigned __int128)(uint64_t)isums[2 * (r * M + m) + 1] << 64) |
+                                        (uint64_t)isums[2 * (r * M + m)]);
+          CHECK(v == iref[x][y][m], "combine (%d, %d): cell (%lld, %lld) integer value %d: low %lld, want low %lld", row_op,
+                outer, (long long)x0[r], (long long)x1[r], m, (long long)v, (long long)iref[x][y][m]);
+        } else if (op[m] == 0) {
+          const double d = sums[r * M + m] - dref[x][y][m];
+          CHECK(d < 1e-6 && d > -1e-6, "combine (%d, %d): cell (%lld, %lld) value %d = %g, want %g", row_op, outer,
+                (long long)x0[r], (long long)x1[r], m, sums[r * M + m], dref[x][y][m]);
+        } else {
+          CHECK(sums[r * M + m] == dref[x][y][m], "combine (%d, %d): cell (%lld, %lld) value %d = %g, want %g", row_op,
+                outer, (long long)x0[r], (long long)x1[r], m, sums[r * M + m], dref[x][y][m]);
+        }
+      }
+    }
+  }
+  CHECK(got == ref_cells, "combine (%d, %d): %d cells, want %d", row_op, outer, got, ref_cells);
+  tessera_c_free(q);
+}
+
+static void test_distinct(int row_op, int outer, int pair_op, int threads) {
+  enum { NR = 2500, NS = 1100, NK = 180, NX = 20, NY = 14, M = 6, NV = 200, NW = 8 };
+  static const int64_t wide[NW] = {INT64_MIN, -1, 0, 1, 7, 1000000007, INT64_MAX - 1, INT64_MAX};
+  static const int of[M] = {1, 2, 0, 0, 1, 2}, is_int[M] = {1, 1, 0, 1, 1, 1};
+  static int64_t rk[NR], rx[NR], rc[NR], rw[NR], ri[NR], rf[NR], sk[NS], sy[NS], sc[NS], sw2[NS], sj[NS], sf[NS];
+  static double rv[NR], sw[NS];
+  static uint64_t rn[NR], sn[NS];
+  static double rd[NR * M], sd[NS * M];
+  static int64_t rdi[NR * M], sdi[NS * M];
+  const int64_t group = -9;
+  memset(rd, 0, sizeof rd);
+  memset(sd, 0, sizeof sd);
+  memset(rdi, 0, sizeof rdi);
+  memset(sdi, 0, sizeof sdi);
+  for (int r = 0; r < NR; r++) {
+    rk[r] = (int64_t)(next_u64() % (NK + NK / 5));
+    rx[r] = (int64_t)(next_u64() % NX);
+    rc[r] = (int64_t)(next_u64() % NV);
+    rw[r] = (int64_t)(next_u64() % NW);
+    rv[r] = (double)((int)(next_u64() % 41) - 20) * 0.25;
+    ri[r] = (int64_t)(next_u64() % 4001) - 2000;
+    rf[r] = (int64_t)(next_u64() % 7);
+    rn[r] = next_u64() % 6 == 0 ? (uint64_t)(1u << (next_u64() % M)) : 0u;
+    rd[r * M + 2] = rn[r] >> 2 & 1 ? 0 : rv[r];
+    rdi[r * M + 0] = rn[r] >> 0 & 1 ? 0 : rc[r];
+    rdi[r * M + 1] = 1;
+    rdi[r * M + 3] = rn[r] >> 3 & 1 ? 0 : ri[r];
+    rdi[r * M + 4] = rn[r] >> 4 & 1 ? 0 : wide[rw[r]];
+    rdi[r * M + 5] = 1;
+    rn[r] &= ~((1u << 1) | (1u << 5));
+  }
+  for (int r = 0; r < NS; r++) {
+    sk[r] = (int64_t)(next_u64() % NK);
+    sy[r] = (int64_t)(next_u64() % NY);
+    sc[r] = (int64_t)(next_u64() % NV);
+    sw2[r] = (int64_t)(next_u64() % NW);
+    sw[r] = (double)((int)(next_u64() % 31) - 15) * 0.5;
+    sj[r] = (int64_t)(next_u64() % 6001) - 3000;
+    sf[r] = (int64_t)(next_u64() % 7);
+    sn[r] = next_u64() % 6 == 0 ? (uint64_t)(1u << (next_u64() % M)) : 0u;
+    sd[r * M + 2] = sn[r] >> 2 & 1 ? 0 : sw[r];
+    sdi[r * M + 0] = 1;
+    sdi[r * M + 1] = sn[r] >> 1 & 1 ? 0 : sc[r];
+    sdi[r * M + 3] = sn[r] >> 3 & 1 ? 0 : sj[r];
+    sdi[r * M + 4] = 1;
+    sdi[r * M + 5] = sn[r] >> 5 & 1 ? 0 : wide[sw2[r]];
+    sn[r] &= ~((1u << 0) | (1u << 4));
+  }
+  static int64_t cnt[NX][NY + 1], vcnt[NX][NY + 1][M], dcnt[NX][NY + 1][M];
+  static unsigned char seen0[NX][NY + 1][NV], seen1[NX][NY + 1][NV], seen4[NX][NY + 1][NW], seen5[NX][NY + 1][NW];
+  static double dref[NX][NY + 1];
+  static __int128 iref[NX][NY + 1];
+  memset(cnt, 0, sizeof cnt);
+  memset(vcnt, 0, sizeof vcnt);
+  memset(dcnt, 0, sizeof dcnt);
+  memset(seen0, 0, sizeof seen0);
+  memset(seen1, 0, sizeof seen1);
+  memset(seen4, 0, sizeof seen4);
+  memset(seen5, 0, sizeof seen5);
+  memset(dref, 0, sizeof dref);
+  memset(iref, 0, sizeof iref);
+  const uint64_t outer_null = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5);
+  int padded = 0, repeats = 0;
+  for (int a = 0; a < NR; a++) {
+    int joined = 0;
+    for (int b = 0; b <= NS; b++) {
+      const int pad = b == NS;
+      if (pad) {
+        if (!outer || joined) continue;
+        padded++;
+      } else if (rk[a] != sk[b] || (row_op && !(rf[a] < sf[b]))) {
+        continue;
+      }
+      joined = 1;
+      const int64_t xv = rx[a], yv = pad ? NY : sy[b];
+      if (pair_op && !(pair_op == 1 ? xv < yv : xv != yv)) continue;
+      cnt[xv][yv]++;
+      const uint64_t skip = rn[a] | (pad ? outer_null : sn[b]);
+      for (int m = 0; m < M; m++) {
+        if (skip >> m & 1) continue;
+        vcnt[xv][yv][m]++;
+        unsigned char *seen = m == 0 ? &seen0[xv][yv][rc[a]] : m == 1 ? &seen1[xv][yv][sc[pad ? 0 : b]]
+                              : m == 4 ? &seen4[xv][yv][rw[a]] : m == 5 ? &seen5[xv][yv][sw2[pad ? 0 : b]] : NULL;
+        if (seen) {
+          repeats += *seen;
+          dcnt[xv][yv][m] += !*seen;
+          *seen = 1;
+        } else if (m == 2) {
+          dref[xv][yv] += rv[a] * sw[b];
+        } else {
+          const __int128 v = (__int128)ri[a] * sj[b];
+          if (vcnt[xv][yv][m] == 1 || v < iref[xv][yv]) iref[xv][yv] = v;
+        }
+      }
+    }
+  }
+  CHECK(!outer || padded > 0, "distinct: no row for the outer group");
+  CHECK(repeats > 1000, "distinct: %d repeated values", repeats);
+  int ref_cells = 0;
+  for (int x = 0; x < NX; x++) {
+    for (int y = 0; y <= NY; y++) ref_cells += cnt[x][y] != 0;
+  }
+  tessera_query_c *q = tessera_c_new_cross(0);
+  tessera_c_set_many(q, M, pair_op);
+  for (int m = 0; m < M; m++) {
+    if (is_int[m]) tessera_c_set_many_int(q, m, 1);
+    tessera_c_set_many_distinct(q, m, of[m]);
+  }
+  tessera_c_set_many_op(q, 3, 1);
+  if (row_op) tessera_c_set_many_row_filter(q, 1);
+  if (outer) tessera_c_set_many_outer(q, group, outer_null);
+  CHECK(tessera_c_add_many2(q, 0, rk, rx, rd, rdi, rn, NR) == 0 && (!row_op || tessera_c_add_many_filter(q, 0, rf, NR) == 0),
+        "distinct: first input");
+  CHECK(tessera_c_add_many2(q, 1, sk, sy, sd, sdi, sn, NS) == 0 && (!row_op || tessera_c_add_many_filter(q, 1, sf, NS) == 0),
+        "distinct: second input");
+  char err[256];
+  CHECK(tessera_c_run(q, 0, 1, 0, -1, threads, -1, 0, err, sizeof err) == TESSERA_C_OK, "distinct: run: %s", err);
+  int64_t x0[64], x1[64], count[64], isums[64 * M * 2];
+  double sums[64 * M];
+  uint64_t nulls[64];
+  int got = 0;
+  size_t n;
+  while ((n = tessera_c_next_many2(q, x0, x1, count, sums, isums, nulls, 64)) > 0) {
+    for (size_t r = 0; r < n; r++) {
+      const int64_t x = x0[r], y = x1[r] == group ? NY : x1[r];
+      const int in_range = x >= 0 && x < NX && y >= 0 && y <= NY;
+      CHECK(in_range && cnt[x][y] == count[r], "distinct (%d, %d, %d): cell (%lld, %lld) count %lld", row_op, outer, pair_op,
+            (long long)x0[r], (long long)x1[r], (long long)count[r]);
+      if (!in_range) continue;
+      got++;
+      for (int m = 0; m < M; m++) {
+        const int is_null = (int)(nulls[r] >> m & 1);
+        CHECK(is_null == (vcnt[x][y][m] == 0), "distinct (%d, %d, %d): cell (%lld, %lld) value %d NULL %d", row_op, outer,
+              pair_op, (long long)x0[r], (long long)x1[r], m, is_null);
+        const __int128 v = (__int128)(((unsigned __int128)(uint64_t)isums[2 * (r * M + m) + 1] << 64) |
+                                      (uint64_t)isums[2 * (r * M + m)]);
+        if (of[m]) {
+          CHECK(v == dcnt[x][y][m], "distinct (%d, %d, %d): cell (%lld, %lld) count %d of distinct values: %lld, want %lld",
+                row_op, outer, pair_op, (long long)x0[r], (long long)x1[r], m, (long long)v, (long long)dcnt[x][y][m]);
+        } else if (is_null) {
+          continue;
+        } else if (m == 3) {
+          CHECK(v == iref[x][y], "distinct (%d, %d, %d): cell (%lld, %lld) minimum: low %lld, want low %lld", row_op, outer,
+                pair_op, (long long)x0[r], (long long)x1[r], (long long)v, (long long)iref[x][y]);
+        } else {
+          const double d = sums[r * M + m] - dref[x][y];
+          CHECK(d < 1e-6 && d > -1e-6, "distinct (%d, %d, %d): cell (%lld, %lld) sum %g, want %g", row_op, outer, pair_op,
+                (long long)x0[r], (long long)x1[r], sums[r * M + m], dref[x][y]);
+        }
+      }
+    }
+  }
+  CHECK(got == ref_cells, "distinct (%d, %d, %d): %d cells, want %d", row_op, outer, pair_op, got, ref_cells);
+  tessera_c_free(q);
+  for (int bad = 0; bad < 2; bad++) {
+    q = tessera_c_new_cross(0);
+    tessera_c_set_many(q, 1, 0);
+    if (bad) tessera_c_set_many_int(q, 0, 1);
+    tessera_c_set_many_distinct(q, 0, 2);
+    if (bad) tessera_c_set_many_outer(q, group, 0);
+    const int64_t k1[1] = {1}, g1[1] = {2}, i1[1] = {3};
+    const double d1[1] = {1.0};
+    CHECK(tessera_c_add_many2(q, 0, k1, g1, bad ? NULL : d1, bad ? i1 : NULL, NULL, 1) == 0 &&
+              tessera_c_add_many2(q, 1, k1, g1, bad ? NULL : d1, bad ? i1 : NULL, NULL, 1) == 0,
+          "distinct: rows of a run that fails");
+    CHECK(tessera_c_run(q, 0, 1, 0, -1, 1, -1, 0, err, sizeof err) != TESSERA_C_OK, "distinct: a run that must fail (%d) ran",
+          bad);
+    tessera_c_free(q);
+  }
+}
+
+static int text_cmpn(const char *a, size_t la, const char *b, size_t lb) {
+  const size_t l = la < lb ? la : lb;
+  const int r = l ? memcmp(a, b, l) : 0;
+  return r ? r : la < lb ? -1 : la > lb ? 1 : 0;
+}
+
+static int text_cmp(const char *a, const char *b) {
+  return text_cmpn(a, strlen(a), b, strlen(b));
+}
+
+static void test_text_minmax(int row_op, int outer, int pair_op, int order, int threads) {
+  enum { NR = 2200, NS = 1000, NK = 160, NX = 14, NY = 10, M = 4, NT = 24 };
+  static const char *const text[NT] = {"",     "a",    "ab",     "abc", "b",  "B",  "z",   "zz", "\xc3\xa9", "\x7f", "\x80", "\xff",
+                                       "0",    "00",   "9",      "10",  "k10", "k9", "k",   "apple", "Apple", "apples", " ", "~"};
+  static int64_t rk[NR], rx[NR], rt[NR], rf[NR], sk[NS], sy[NS], st[NS], sf[NS];
+  static double rv[NR], sw[NS];
+  static uint64_t rn[NR], sn[NS];
+  static double rd[NR * M], sd[NS * M];
+  static int64_t rdi[NR * M], sdi[NS * M];
+  const int64_t group = -9;
+  memset(rd, 0, sizeof rd);
+  memset(sd, 0, sizeof sd);
+  memset(rdi, 0, sizeof rdi);
+  memset(sdi, 0, sizeof sdi);
+  tessera_dict_c *d1 = tessera_dict_new(), *d2 = tessera_dict_new();
+  for (int r = 0; r < NR; r++) {
+    rk[r] = (int64_t)(next_u64() % (NK + NK / 5));
+    rx[r] = (int64_t)(next_u64() % NX);
+    rt[r] = (int64_t)(next_u64() % NT);
+    rf[r] = (int64_t)(next_u64() % 7);
+    rv[r] = (double)((int)(next_u64() % 41) - 20) * 0.25;
+    rn[r] = next_u64() % 5 == 0 ? (uint64_t)(1u << (next_u64() % M)) : 0u;
+    rn[r] &= ~(uint64_t)(1u << 1);
+    if (rn[r] & 1u) rn[r] |= 1u << 2;
+    if (rn[r] >> 2 & 1) rn[r] |= 1u;
+    const int64_t code = rn[r] & 1u ? 0 : tessera_dict_code(d1, text[rt[r]], strlen(text[rt[r]]));
+    rdi[r * M + 0] = code;
+    rdi[r * M + 1] = 1;
+    rdi[r * M + 2] = code;
+    rd[r * M + 3] = rn[r] >> 3 & 1 ? 0 : rv[r];
+  }
+  for (int r = 0; r < NS; r++) {
+    sk[r] = (int64_t)(next_u64() % NK);
+    sy[r] = (int64_t)(next_u64() % NY);
+    st[r] = (int64_t)(next_u64() % NT);
+    sf[r] = (int64_t)(next_u64() % 7);
+    sw[r] = (double)((int)(next_u64() % 31) - 15) * 0.5;
+    sn[r] = next_u64() % 5 == 0 ? (uint64_t)(1u << (next_u64() % M)) : 0u;
+    sn[r] &= ~(uint64_t)((1u << 0) | (1u << 2));
+    sdi[r * M + 0] = 1;
+    sdi[r * M + 1] = sn[r] >> 1 & 1 ? 0 : tessera_dict_code(d2, text[st[r]], strlen(text[st[r]]));
+    sdi[r * M + 2] = 1;
+    sd[r * M + 3] = sn[r] >> 3 & 1 ? 0 : sw[r];
+  }
+  CHECK(tessera_dict_size(d1) == NT && tessera_dict_size(d2) == NT, "text: %zu and %zu strings coded, want %d",
+        tessera_dict_size(d1), tessera_dict_size(d2), NT);
+  if (order) {
+    int64_t rank[NT];
+    for (int64_t c = 0; c < NT; c++) {
+      size_t len;
+      const char *sc = tessera_dict_str(d1, c, &len);
+      rank[c] = 0;
+      for (int t = 0; t < NT; t++) rank[c] += text_cmpn(text[t], strlen(text[t]), sc, len) > 0;
+    }
+    CHECK(tessera_dict_set_order(d1, rank, NT) == 0, "text: set_order");
+  }
+  static int64_t cnt[NX][NY + 1], vcnt[NX][NY + 1][M];
+  static int best[NX][NY + 1][M];
+  static double dref[NX][NY + 1];
+  memset(cnt, 0, sizeof cnt);
+  memset(vcnt, 0, sizeof vcnt);
+  memset(dref, 0, sizeof dref);
+  const uint64_t outer_null = (1u << 1) | (1u << 3);
+  int padded = 0;
+  for (int a = 0; a < NR; a++) {
+    int joined = 0;
+    for (int b = 0; b <= NS; b++) {
+      const int pad = b == NS;
+      if (pad) {
+        if (!outer || joined) continue;
+        padded++;
+      } else if (rk[a] != sk[b] || (row_op && !(rf[a] < sf[b]))) {
+        continue;
+      }
+      joined = 1;
+      const int64_t xv = rx[a], yv = pad ? NY : sy[b];
+      if (pair_op && !(pair_op == 1 ? xv < yv : xv != yv)) continue;
+      cnt[xv][yv]++;
+      const uint64_t skip = rn[a] | (pad ? outer_null : sn[b]);
+      for (int m = 0; m < M; m++) {
+        if (skip >> m & 1) continue;
+        const int first = vcnt[xv][yv][m]++ == 0;
+        if (m == 3) {
+          dref[xv][yv] += rv[a] * sw[b];
+          continue;
+        }
+        const int t = (int)(m == 1 ? st[b] : rt[a]);
+        int c = first ? 0 : text_cmp(text[t], text[best[xv][yv][m]]);
+        if (order && m != 1) c = -c;
+        if (first || (m == 0 ? c < 0 : c > 0)) best[xv][yv][m] = t;
+      }
+    }
+  }
+  CHECK(!outer || padded > 0, "text: no row for the outer group");
+  int ref_cells = 0, ref_nulls = 0, differ = 0;
+  for (int x = 0; x < NX; x++) {
+    for (int y = 0; y <= NY; y++) {
+      ref_cells += cnt[x][y] != 0;
+      for (int m = 0; m < 3 && cnt[x][y]; m++) ref_nulls += vcnt[x][y][m] == 0;
+      differ += cnt[x][y] && vcnt[x][y][0] && best[x][y][0] != best[x][y][2];
+    }
+  }
+  CHECK(differ > 20, "text: %d cells whose smallest and largest strings differ", differ);
+  tessera_query_c *q = tessera_c_new_cross(0);
+  tessera_c_set_many(q, M, pair_op);
+  for (int m = 0; m < 3; m++) {
+    tessera_c_set_many_int(q, m, 1);
+    tessera_c_set_many_op(q, m, m == 0 ? 1 : 2);
+    tessera_c_set_many_dict(q, m, m == 1 ? d2 : d1, m == 1 ? 2 : 1);
+  }
+  if (row_op) tessera_c_set_many_row_filter(q, 1);
+  if (outer) tessera_c_set_many_outer(q, group, outer_null);
+  CHECK(tessera_c_add_many2(q, 0, rk, rx, rd, rdi, rn, NR) == 0 && (!row_op || tessera_c_add_many_filter(q, 0, rf, NR) == 0),
+        "text: first input");
+  CHECK(tessera_c_add_many2(q, 1, sk, sy, sd, sdi, sn, NS) == 0 && (!row_op || tessera_c_add_many_filter(q, 1, sf, NS) == 0),
+        "text: second input");
+  char err[256];
+  CHECK(tessera_c_run(q, 0, 1, 0, -1, threads, -1, 0, err, sizeof err) == TESSERA_C_OK, "text: run: %s", err);
+  int64_t x0[64], x1[64], count[64], isums[64 * M * 2];
+  double sums[64 * M];
+  uint64_t nulls[64];
+  int got = 0, got_nulls = 0;
+  size_t n;
+  while ((n = tessera_c_next_many2(q, x0, x1, count, sums, isums, nulls, 64)) > 0) {
+    for (size_t r = 0; r < n; r++) {
+      const int64_t x = x0[r], y = x1[r] == group ? NY : x1[r];
+      const int in_range = x >= 0 && x < NX && y >= 0 && y <= NY;
+      CHECK(in_range && cnt[x][y] == count[r], "text (%d, %d, %d, %d): cell (%lld, %lld) count %lld", row_op, outer, pair_op,
+            order, (long long)x0[r], (long long)x1[r], (long long)count[r]);
+      if (!in_range) continue;
+      got++;
+      for (int m = 0; m < M; m++) {
+        const int is_null = (int)(nulls[r] >> m & 1);
+        CHECK(is_null == (vcnt[x][y][m] == 0), "text (%d, %d, %d, %d): cell (%lld, %lld) value %d NULL %d", row_op, outer,
+              pair_op, order, (long long)x0[r], (long long)x1[r], m, is_null);
+        got_nulls += is_null && m < 3;
+        if (is_null) continue;
+        if (m == 3) {
+          const double d = sums[r * M + m] - dref[x][y];
+          CHECK(d < 1e-6 && d > -1e-6, "text (%d, %d, %d, %d): cell (%lld, %lld) sum %g, want %g", row_op, outer, pair_op,
+                order, (long long)x0[r], (long long)x1[r], sums[r * M + m], dref[x][y]);
+          continue;
+        }
+        size_t len = 0;
+        const char *str = tessera_c_many_str(q, (size_t)m, isums[2 * (r * M + m)], &len);
+        const char *want = text[best[x][y][m]];
+        CHECK(str && len == strlen(want) && memcmp(str, want, len) == 0,
+              "text (%d, %d, %d, %d): cell (%lld, %lld) value %d: code %lld, want the string of index %d", row_op, outer,
+              pair_op, order, (long long)x0[r], (long long)x1[r], m, (long long)isums[2 * (r * M + m)], best[x][y][m]);
+      }
+    }
+  }
+  CHECK(got == ref_cells, "text (%d, %d, %d, %d): %d cells, want %d", row_op, outer, pair_op, order, got, ref_cells);
+  CHECK(got_nulls == ref_nulls, "text (%d, %d, %d, %d): %d NULL values, want %d", row_op, outer, pair_op, order, got_nulls,
+        ref_nulls);
+  CHECK(tessera_c_many_str(q, 3, 0, NULL) == NULL && tessera_c_many_str(q, 0, NT, NULL) == NULL &&
+            tessera_c_many_str(q, 0, -1, NULL) == NULL,
+        "text: a string for a sum without a dictionary or for no code");
+  tessera_c_free(q);
+  for (int bad = 0; bad < 8; bad++) {
+    q = tessera_c_new_cross(0);
+    tessera_c_set_many(q, 1, 0);
+    if (bad != 1) tessera_c_set_many_int(q, 0, 1);
+    if (bad != 0 && bad != 2) tessera_c_set_many_op(q, 0, 1);
+    if (bad == 2) tessera_c_set_many_distinct(q, 0, 1);
+    if (bad == 3) tessera_c_set_many_combine(q, 0, 1);
+    if (bad == 4) tessera_c_set_xdict(q, d1);
+    tessera_c_set_many_dict(q, 0, d1, 1);
+    const int64_t k1[1] = {1}, g1[1] = {2}, i1[1] = {bad == 5 ? NT : 3}, one[1] = {1};
+    const double v1[1] = {1.0};
+    CHECK((bad == 7 || tessera_c_add_many2(q, 0, k1, g1, bad == 1 ? v1 : NULL, bad == 1 ? NULL : i1, NULL, 1) == 0) &&
+              tessera_c_add_many2(q, 1, k1, g1, bad == 1 ? v1 : NULL, bad == 1 ? NULL : one, NULL, 1) == 0,
+          "text: rows of run %d", bad);
+    char want[16];
+    size_t want_len = 0;
+    const char *w3 = tessera_dict_str(d1, 3, &want_len);
+    CHECK(w3 && want_len < sizeof want, "text: the string of code 3");
+    if (w3 && want_len < sizeof want) memcpy(want, w3, want_len);
+    const int rc = tessera_c_run(q, 0, 1, 0, -1, 1, -1, 0, err, sizeof err);
+    CHECK((rc == TESSERA_C_OK) == (bad >= 6), "text: run %d returned %d", bad, rc);
+    if (rc == TESSERA_C_OK) {
+      int64_t c0[4], c1[4], cn[4], ci[8];
+      double cs[4];
+      uint64_t cm[4];
+      size_t len = 0;
+      const size_t cells = tessera_c_next_many2(q, c0, c1, cn, cs, ci, cm, 4);
+      CHECK(cells == (bad == 6 ? 1u : 0u), "text: run %d gave %zu cells", bad, cells);
+      if (cells == 1) {
+        const char *str = tessera_c_many_str(q, 0, ci[0], &len);
+        CHECK(str && len == want_len && memcmp(str, want, len) == 0, "text: run %d: the one row's string", bad);
+      }
+    }
+    tessera_c_free(q);
+  }
+  tessera_dict_free(d1);
+  tessera_dict_free(d2);
+}
+
 int main(void) {
   printf("tessera %s, API %d (header %d), core variant %s\n", tessera_c_version(), tessera_c_api_version(),
          TESSERA_API_VERSION, tessera_c_isa());
@@ -1165,7 +2283,37 @@ int main(void) {
     }
   test_float_values();
   for (int op = 0; op <= 5; op++) test_null_sums(op, op == 0 ? 1 : 4);
+  for (int op = 0; op <= 5; op++) test_minmax(op, op == 0 ? 1 : 4);
+  for (int kind = 0; kind <= 4; kind++) test_outer(kind, kind == 0 ? 1 : 4, 0);
+  for (int kind = 0; kind <= 4; kind++) test_outer(kind, kind == 1 ? 1 : 4, 1);
+  test_row_errors(1);
+  test_row_errors(4);
+  for (int op = 1; op <= 5; op++) {
+    test_row_filter(op, 0, 0, op == 1 ? 1 : 4);
+    test_row_filter(op, 0, 1, op == 5 ? 1 : 4);
+    test_row_filter(op, 6 - op, op & 1, op == 3 ? 1 : 4);
+  }
+  test_combine(0, 0, 0, 4);
+  test_combine(1, 0, 0, 1);
+  test_combine(0, 1, 0, 4);
+  test_combine(1, 1, 0, 4);
+  test_combine(0, 0, 1, 4);
+  test_combine(1, 1, 1, 1);
+  test_distinct(0, 0, 0, 4);
+  test_distinct(1, 0, 0, 1);
+  test_distinct(0, 1, 0, 4);
+  test_distinct(1, 1, 0, 4);
+  test_distinct(0, 0, 5, 4);
+  test_distinct(1, 0, 1, 1);
+  test_text_minmax(0, 0, 0, 0, 4);
+  test_text_minmax(1, 0, 0, 0, 1);
+  test_text_minmax(0, 1, 0, 0, 4);
+  test_text_minmax(1, 1, 0, 1, 4);
+  test_text_minmax(0, 0, 5, 1, 4);
+  test_text_minmax(1, 0, 1, 0, 1);
   test_null_float_errors();
+  test_many_accum(1);
+  test_many_accum(4);
   test_many_edges();
   printf("%s (%d failures)\n", fails ? "FAILED" : "all passed", fails);
   return fails ? 1 : 0;

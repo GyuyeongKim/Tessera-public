@@ -15,12 +15,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
-#if defined(__GLIBCXX__)
-#include <parallel/algorithm>
-namespace tessera_par = __gnu_parallel;
-#else
-namespace tessera_par = std;
-#endif
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -49,15 +43,6 @@ constexpr int S = 32;
 constexpr int KC = 64;
 constexpr int PANEL = S * KC;
 constexpr uint64_t POSK = 1000003;
-#ifndef PAIR_VARIANT
-#define PAIR_VARIANT 0
-#endif
-#ifndef TILE_LOAD_A
-#define TILE_LOAD_A GT_LOAD
-#endif
-#ifndef TILE_LOAD_B
-#define TILE_LOAD_B GT_LOAD
-#endif
 
 double now_s() {
   timespec ts;
@@ -348,7 +333,6 @@ void dense_square(const Csr& X, int H, const Options& opt, Stats& S_, std::vecto
                            D + bj, H, 0, 0.0f, C + (size_t)bi * H + bj, H, &co);
       }
   }
-  double t3 = now_s();
 #pragma omp parallel num_threads(T)
   {
     int tid = omp_get_thread_num();
@@ -363,8 +347,6 @@ void dense_square(const Csr& X, int H, const Options& opt, Stats& S_, std::vecto
   D_buf.reset();
   C_buf.reset();
   S_.t_dense = now_s() - t2;
-  S_.tdpbuud = 0;
-  (void)t3;
 }
 #endif
 
@@ -412,12 +394,10 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
   const bool cross = opt.cross_hx >= 0;
   const int HC = cross ? opt.H : 0, CHX = cross ? opt.cross_hx : 0, CLX = cross ? opt.cross_lx_end : 0;
   const bool grid_vals = !TESSERA_GRID_VNNI || X.val.empty() || *std::max_element(X.val.begin(), X.val.end()) <= 127;
-  const int H = !(TESSERA_GRID && opt.dense && !general && X.ival.empty() && X.xval.empty() && X.xval_wide.empty() &&
+  const int H = !(TESSERA_GRID && !general && X.ival.empty() && X.xval.empty() && X.xval_wide.empty() &&
                   grid_vals) ? 0
                 : cross                                     ? HC
                                                             : (std::min(opt.H, X.n_cols) + S - 1) / S * S;
-  const int co_order = cross ? 0 : opt.co_order;
-  (void)co_order;
   const bool has_val = !X.val.empty();
   const bool wide = !X.ival.empty();
   std::vector<Checksum> part(T);
@@ -500,11 +480,6 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
     return Checksum();
   };
 
-  const int H1 = (opt.pair_frontier > 0 && opt.pair_frontier < H && !general && !cross && opt.dense_mode == DenseMode::GRID)
-                     ? opt.pair_frontier / S * S
-                     : H;
-  const bool pairs_on = H1 < H;
-  std::vector<int32_t> fpre, fbeg;
 #if defined(TESSERA_MKL) && TESSERA_ISA_AMX
   if (H > 0 && opt.dense_mode != DenseMode::GRID && !cross) {
     dense_square(X, H, opt, S_, part, emit);
@@ -517,7 +492,6 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
 #endif
     const int NB = H / S;
     std::vector<int32_t> rows;
-    std::vector<uint64_t> key;
 #ifdef TESSERA_HL_PROFILE
     double po[4] = {now_s(), 0, 0, 0};
 #endif
@@ -527,8 +501,7 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
       for (int32_t r = 0; r < X.n_rows; r++) {
         uint32_t m1 = ~0u, m2 = ~0u;
         bool any = false, side1 = false;
-        const int KH = (X.ptr[r + 1] > X.ptr[r] && X.idx[X.ptr[r]] < H1) ? H1 : H;
-        for (int64_t e = X.ptr[r]; e < X.ptr[r + 1] && X.idx[e] < KH; e++) {
+        for (int64_t e = X.ptr[r]; e < X.ptr[r + 1] && X.idx[e] < H; e++) {
           any = true;
           side1 = side1 || X.idx[e] >= CHX;
           m1 = std::min(m1, mh(X.idx[e], 0x9E3779B97F4A7C15ull));
@@ -537,8 +510,7 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
         if (cross) any = any && side1 && X.idx[X.ptr[r]] < CHX;
         if (any) {
           if (!opt.reorder) k[r] = (uint64_t)r;
-          else if (!pairs_on) k[r] = (uint64_t)m1 << 32 | m2;
-          else k[r] = (uint64_t)(KH == H1 ? 0 : 1) << 63 | (uint64_t)(m1 >> 1) << 32 | m2;
+          else k[r] = (uint64_t)m1 << 32 | m2;
         }
       }
 #ifdef TESSERA_HL_PROFILE
@@ -559,78 +531,6 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
 #endif
       rows.resize(kr.size());
       for (size_t p = 0; p < kr.size(); p++) rows[p] = kr[p].second;
-    }
-    std::vector<int32_t> pi(H), ipi(H);
-    for (int32_t i = 0; i < H; i++) pi[i] = ipi[i] = i;
-    for (int round = 0; opt.co_mode == 2 && round < co_order; round++) {
-      std::vector<std::pair<uint64_t, int32_t>> ki(H);
-      {
-        std::vector<std::vector<uint32_t>> m1(T, std::vector<uint32_t>(H, ~0u)), m2(T, std::vector<uint32_t>(H, ~0u));
-#pragma omp parallel for num_threads(T) schedule(static)
-        for (size_t p = 0; p < rows.size(); p++) {
-          const int32_t r = rows[p];
-          const uint32_t c = (uint32_t)(p / KC);
-          const uint32_t h1 = mh(c, 0x9E3779B97F4A7C15ull), h2 = mh(c, 0xD6E8FEB86659FD93ull);
-          auto& a = m1[omp_get_thread_num()];
-          auto& b = m2[omp_get_thread_num()];
-          for (int64_t e = X.ptr[r]; e < X.ptr[r + 1] && X.idx[e] < H; e++) {
-            a[X.idx[e]] = std::min(a[X.idx[e]], h1);
-            b[X.idx[e]] = std::min(b[X.idx[e]], h2);
-          }
-        }
-        for (int32_t i = 0; i < H; i++) {
-          uint32_t a = ~0u, b = ~0u;
-          for (int t = 0; t < T; t++) { a = std::min(a, m1[t][i]); b = std::min(b, m2[t][i]); }
-          ki[i] = {(uint64_t)a << 32 | b, i};
-        }
-      }
-      std::sort(ki.begin(), ki.end());
-      for (int32_t q = 0; q < H; q++) { pi[ki[q].second] = q; ipi[q] = ki[q].second; }
-      if (round + 1 == co_order) break;
-      std::vector<std::pair<uint64_t, int32_t>> kr(rows.size());
-#pragma omp parallel for num_threads(T) schedule(static)
-      for (size_t p = 0; p < rows.size(); p++) {
-        const int32_t r = rows[p];
-        uint32_t a = ~0u, b = ~0u;
-        for (int64_t e = X.ptr[r]; e < X.ptr[r + 1] && X.idx[e] < H; e++) {
-          const uint32_t tile = (uint32_t)(pi[X.idx[e]] >> 4);
-          a = std::min(a, mh(tile, 0x9E3779B97F4A7C15ull));
-          b = std::min(b, mh(tile, 0xD6E8FEB86659FD93ull));
-        }
-        kr[p] = {(uint64_t)a << 32 | b, r};
-      }
-      tessera_par::sort(kr.begin(), kr.end());
-      for (size_t p = 0; p < kr.size(); p++) rows[p] = kr[p].second;
-    }
-    for (int round = 0; opt.co_mode != 2 && round < co_order; round++) {
-      if (round > 0) {
-        std::vector<std::pair<double, int32_t>> kr(rows.size());
-#pragma omp parallel for num_threads(T) schedule(static)
-        for (size_t p = 0; p < rows.size(); p++) {
-          const int32_t r = rows[p];
-          double sum = 0, cnt = 0;
-          for (int64_t e = X.ptr[r]; e < X.ptr[r + 1] && X.idx[e] < H; e++) { sum += pi[X.idx[e]]; cnt++; }
-          kr[p] = {sum / cnt, r};
-        }
-        tessera_par::stable_sort(kr.begin(), kr.end());
-        for (size_t p = 0; p < kr.size(); p++) rows[p] = kr[p].second;
-      }
-      std::vector<std::vector<double>> sum(T, std::vector<double>(H, 0.0)), cnt(T, std::vector<double>(H, 0.0));
-#pragma omp parallel for num_threads(T) schedule(static)
-      for (size_t p = 0; p < rows.size(); p++) {
-        const int32_t r = rows[p];
-        auto& su = sum[omp_get_thread_num()];
-        auto& cn = cnt[omp_get_thread_num()];
-        for (int64_t e = X.ptr[r]; e < X.ptr[r + 1] && X.idx[e] < H; e++) { su[X.idx[e]] += (double)p; cn[X.idx[e]] += 1; }
-      }
-      std::vector<std::pair<double, int32_t>> ki(H);
-      for (int32_t i = 0; i < H; i++) {
-        double su = 0, cn = 0;
-        for (int t = 0; t < T; t++) { su += sum[t][i]; cn += cnt[t][i]; }
-        ki[i] = {cn > 0 ? su / cn : 1e300, i};
-      }
-      std::stable_sort(ki.begin(), ki.end());
-      for (int32_t q = 0; q < H; q++) { pi[ki[q].second] = q; ipi[q] = ki[q].second; }
     }
     const int64_t nrows = rows.size();
     const int64_t nchunks = (nrows + KC - 1) / KC;
@@ -657,7 +557,7 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
           uint64_t bit = 1ull << (c & 63);
           for (int64_t p = c * KC; p < std::min(nrows, (c + 1) * KC); p++) {
             int32_t r = rows[p];
-            for (int64_t e = X.ptr[r]; e < X.ptr[r + 1] && X.idx[e] < H; e++) loc[pi[X.idx[e]] / S] |= bit;
+            for (int64_t e = X.ptr[r]; e < X.ptr[r + 1] && X.idx[e] < H; e++) loc[X.idx[e] / S] |= bit;
           }
         }
         for (int b = 0; b < NB; b++)
@@ -687,7 +587,6 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
     uint8_t* A = A_buf.get();
     uint8_t* B = B_buf.get();
     uint8_t* HM = HM_buf.get();
-    std::vector<uint16_t> pcnt(pairs_on ? npanels : 0);
 #ifdef TESSERA_HL_PROFILE
     pp_[3] = now_s();
 #endif
@@ -699,14 +598,13 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
           int32_t r = rows[p];
           int k = (int)(p - c * KC);
           for (int64_t e = X.ptr[r]; e < X.ptr[r + 1] && X.idx[e] < H; e++) {
-            int it = pi[X.idx[e]], b = it / S, m = it % S;
+            int it = X.idx[e], b = it / S, m = it % S;
             size_t bw = (size_t)b * nwords + w;
             int64_t px = off[b] + pre[bw] + __builtin_popcountll(bm[bw] & below);
             uint8_t v = has_val ? X.val[e] : 1;
             A[(size_t)px * PANEL + m * KC + k] = v;
             B[(size_t)px * PANEL + (k >> 2) * (S * 4) + m * 4 + (k & 3)] = v;
             HM[px] |= (uint8_t)(1 << (m >> 4));
-            if (pairs_on) pcnt[px]++;
           }
         }
       }
@@ -716,97 +614,25 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
     fprintf(stderr, "# panel profile (s): bitmaps %.4f ranks %.4f zeroed %.4f (%.2f GB) fill %.4f\n", pp_[1] - pp_[0],
             pp_[2] - pp_[1], pp_[3] - pp_[2], 2.0 * npanels * PANEL / 1e9, pp_[4] - pp_[3]);
 #endif
-    const int NB1 = H1 / S;
-    fpre.assign(NB, 0);
-    for (int b = 0; b < NB1; b++) fpre[b] = b + 1;
+    std::vector<int32_t> fpre(NB), fbeg(NB, 0);
+    for (int b = 0; b < NB; b++) fpre[b] = b + 1;
     if (cross)
       for (int b = 0; b < NB; b++) fpre[b] = b < CHX / S ? 0 : CHX / S;
-    fbeg.assign(NB, 0);
     if (opt.sim_lo)
       for (int b = 0; b < NB; b++) fbeg[b] = std::min(b, opt.sim_lo[(size_t)b * S] / S);
-    if (pairs_on) {
-#pragma omp parallel for num_threads(T) schedule(dynamic, 1)
-      for (int b2 = NB1; b2 < NB; b2++) {
-        int b1 = 0;
-        for (; b1 <= b2; b1++) {
-          double td = 0, est = 0;
-          for (int64_t w = 0; w < nwords; w++) {
-            const uint64_t m1 = bm[(size_t)b1 * nwords + w], m2 = bm[(size_t)b2 * nwords + w];
-            uint64_t x = m1 & m2;
-            while (x) {
-              const uint64_t low = (x & -x) - 1;
-              const int64_t i1 = off[b1] + pre[(size_t)b1 * nwords + w] + __builtin_popcountll(m1 & low);
-              const int64_t i2 = off[b2] + pre[(size_t)b2 * nwords + w] + __builtin_popcountll(m2 & low);
-              td += __builtin_popcount(HM[i1]) * __builtin_popcount(HM[i2]);
-              est += (double)pcnt[i1] * pcnt[i2] / KC;
-              x &= x - 1;
-            }
-          }
-          if (opt.pair_tdp_ns * td > opt.pair_prod_ns * est) break;
-        }
-        fpre[b2] = b1;
-      }
-      for (int b = NB1; b < NB; b++) S_.pair_prefix += fpre[b];
-    }
     double t2 = now_s();
     S_.t_panels = t2 - t1;
 
     std::vector<uint64_t> tdp(T, 0), npair(T, 0);
-    const bool permuted = co_order > 0;
     auto emit_block = [&](int tid, Checksum& ck, int b1, int b2, const int32_t* cb) {
       const uint64_t i0 = (uint64_t)b1 * S, j0 = (uint64_t)b2 * S;
       for (int m = 0; m < S; m++)
         for (int q = (b1 == b2 ? m : 0); q < S; q++) {
           int32_t s = cb[m * S + q];
           if (!s) continue;
-          if (permuted) emit(tid, ck, ipi[i0 + m], ipi[j0 + q], (uint32_t)s);
-          else emit(tid, ck, i0 + m, j0 + q, (uint32_t)s);
+          emit(tid, ck, i0 + m, j0 + q, (uint32_t)s);
         }
     };
-#define TESSERA_TILE_PRODUCTS(pa, pb, h1, h2)                                                         \
-    if (((h1) & (h2)) == 3) {                                                                        \
-      TILE_LOAD_A(4, pa, KC);                                                                        \
-      TILE_LOAD_B(6, pb, S * 4);                                                                     \
-      TILE_LOAD_A(5, (pa) + 16 * KC, KC);                                                            \
-      TILE_LOAD_B(7, (pb) + 64, S * 4);                                                              \
-      GT_DP(0, 4, 6);                                                                         \
-      GT_DP(1, 4, 7);                                                                         \
-      GT_DP(2, 5, 6);                                                                         \
-      GT_DP(3, 5, 7);                                                                         \
-      n += 4;                                                                                        \
-    } else {                                                                                         \
-      if ((h1) & 1) TILE_LOAD_A(4, pa, KC);                                                          \
-      if ((h1) & 2) TILE_LOAD_A(5, (pa) + 16 * KC, KC);                                              \
-      if ((h2) & 1) TILE_LOAD_B(6, pb, S * 4);                                                       \
-      if ((h2) & 2) TILE_LOAD_B(7, (pb) + 64, S * 4);                                                \
-      if ((h1) & (h2) & 1) GT_DP(0, 4, 6);                                                    \
-      if (((h1) & 1) && ((h2) & 2)) GT_DP(1, 4, 7);                                           \
-      if (((h1) & 2) && ((h2) & 1)) GT_DP(2, 5, 6);                                           \
-      if ((h1) & (h2) & 2) GT_DP(3, 5, 7);                                                    \
-      n += __builtin_popcount(h1) * __builtin_popcount(h2);                                          \
-    }
-#if PAIR_VARIANT == 2
-#define TESSERA_PAIR_WORD(x, m1w, m2w, base1, base2)                                                 \
-    {                                                                                                \
-      const uint8_t* pas_[64];                                                                       \
-      const uint8_t* pbs_[64];                                                                       \
-      uint8_t hs_[64];                                                                               \
-      int nc_ = 0;                                                                                   \
-      while (x) {                                                                                    \
-        const uint64_t low = (x & -x) - 1;                                                           \
-        const int64_t i1 = (base1) + __builtin_popcountll((m1w) & low);                              \
-        const int64_t i2 = (base2) + __builtin_popcountll((m2w) & low);                              \
-        pas_[nc_] = A + (size_t)i1 * PANEL;                                                          \
-        pbs_[nc_] = B + (size_t)i2 * PANEL;                                                          \
-        hs_[nc_++] = (uint8_t)(HM[i1] | HM[i2] << 2);                                                \
-        x &= x - 1;                                                                                  \
-      }                                                                                              \
-      for (int q_ = 0; q_ < nc_; q_++) {                                                             \
-        const unsigned h1_ = hs_[q_] & 3, h2_ = hs_[q_] >> 2;                                        \
-        TESSERA_TILE_PRODUCTS(pas_[q_], pbs_[q_], h1_, h2_)                                          \
-      }                                                                                              \
-    }
-#elif PAIR_VARIANT == 1
 #define TESSERA_PAIR_WORD(x, m1w, m2w, base1, base2)                                                 \
     while (x) {                                                                                      \
       uint64_t low = (x & -x) - 1;                                                                   \
@@ -815,22 +641,10 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
       const uint8_t* pa = A + (size_t)i1 * PANEL;                                                    \
       const uint8_t* pb = B + (size_t)i2 * PANEL;                                                    \
       const unsigned h1 = HM[i1], h2 = HM[i2];                                                       \
-      TESSERA_TILE_PRODUCTS(pa, pb, h1, h2)                                                          \
-      x &= x - 1;                                                                                    \
-    }
-#else
-#define TESSERA_PAIR_WORD(x, m1w, m2w, base1, base2)                                                 \
-    while (x) {                                                                                      \
-      uint64_t low = (x & -x) - 1;                                                                   \
-      const int64_t i1 = (base1) + __builtin_popcountll((m1w) & low);                                \
-      const int64_t i2 = (base2) + __builtin_popcountll((m2w) & low);                                \
-      const uint8_t* pa = A + (size_t)i1 * PANEL;                                                    \
-      const uint8_t* pb = B + (size_t)i2 * PANEL;                                                    \
-      const unsigned h1 = HM[i1], h2 = HM[i2];                                                       \
-      if (h1 & 1) TILE_LOAD_A(4, pa, KC);                                                            \
-      if (h1 & 2) TILE_LOAD_A(5, pa + 16 * KC, KC);                                                  \
-      if (h2 & 1) TILE_LOAD_B(6, pb, S * 4);                                                         \
-      if (h2 & 2) TILE_LOAD_B(7, pb + 64, S * 4);                                                    \
+      if (h1 & 1) GT_LOAD(4, pa, KC);                                                                \
+      if (h1 & 2) GT_LOAD(5, pa + 16 * KC, KC);                                                      \
+      if (h2 & 1) GT_LOAD(6, pb, S * 4);                                                             \
+      if (h2 & 2) GT_LOAD(7, pb + 64, S * 4);                                                        \
       if (h1 & h2 & 1) GT_DP(0, 4, 6);                                                        \
       if ((h1 & 1) && (h2 & 2)) GT_DP(1, 4, 7);                                               \
       if ((h1 & 2) && (h2 & 1)) GT_DP(2, 5, 6);                                               \
@@ -838,7 +652,6 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
       n += __builtin_popcount(h1) * __builtin_popcount(h2);                                          \
       x &= x - 1;                                                                                    \
     }
-#endif
     if (opt.group <= 0) {
 #pragma omp parallel num_threads(T)
       {
@@ -975,7 +788,6 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
       for (int t = 0; t < T; t++) S_.c_reloads += pw[t];
     }
 #undef TESSERA_PAIR_WORD
-#undef TESSERA_TILE_PRODUCTS
     for (int t = 0; t < T; t++) { S_.tdpbuud += tdp[t]; S_.block_pairs += npair[t]; }
     A_buf.reset();
     B_buf.reset();
@@ -992,13 +804,12 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
   std::vector<double> cwval;
   std::vector<int64_t> cxval;
   std::vector<__int128> cxval_wide;
-  const int HS = H1;
-  if (HS < M && (opt.sparse || opt.hl)) {
+  if (H < M) {
     double tc = now_s();
     cptr.assign(M + 1, 0);
-    if (T > 1 && (int64_t)T * (M - HS) > X.ptr[X.n_rows]) {
+    if (T > 1 && (int64_t)T * (M - H) > X.ptr[X.n_rows]) {
       constexpr int BLOCK_BITS = 15;
-      const int64_t blocks = ((int64_t)(M - HS - 1) >> BLOCK_BITS) + 1;
+      const int64_t blocks = ((int64_t)(M - H - 1) >> BLOCK_BITS) + 1;
       std::vector<std::vector<int64_t>> bcnt(T);
 #pragma omp parallel num_threads(T)
       {
@@ -1007,7 +818,7 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
 #pragma omp for schedule(static)
         for (int32_t r = 0; r < X.n_rows; r++) {
           if (!ok) continue;
-          for (int64_t e = X.ptr[r + 1] - 1; e >= X.ptr[r] && X.idx[e] >= HS; e--) c[(X.idx[e] - HS) >> BLOCK_BITS]++;
+          for (int64_t e = X.ptr[r + 1] - 1; e >= X.ptr[r] && X.idx[e] >= H; e--) c[(X.idx[e] - H) >> BLOCK_BITS]++;
         }
       }
       if (space.oom.load()) return out_of_memory();
@@ -1025,8 +836,8 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
         auto& c = bcnt[omp_get_thread_num()];
 #pragma omp for schedule(static)
         for (int32_t r = 0; r < X.n_rows; r++)
-          for (int64_t e = X.ptr[r + 1] - 1; e >= X.ptr[r] && X.idx[e] >= HS; e--)
-            parted[c[(X.idx[e] - HS) >> BLOCK_BITS]++] = {X.idx[e], r, e};
+          for (int64_t e = X.ptr[r + 1] - 1; e >= X.ptr[r] && X.idx[e] >= H; e--)
+            parted[c[(X.idx[e] - H) >> BLOCK_BITS]++] = {X.idx[e], r, e};
       }
       crow.resize(entries);
       if (has_val) cval.resize(entries);
@@ -1041,7 +852,7 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
 #pragma omp for schedule(dynamic, 1)
         for (int64_t b = 0; b < blocks; b++) {
           if (!ok) continue;
-          const int64_t base = (b << BLOCK_BITS) + HS;
+          const int64_t base = (b << BLOCK_BITS) + H;
           const int64_t width = std::min<int64_t>((int64_t)1 << BLOCK_BITS, M - base);
           std::fill(at.begin(), at.begin() + width, 0);
           for (int64_t o = bptr[b]; o < bptr[b + 1]; o++) at[parted[o].item - base]++;
@@ -1066,17 +877,17 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
 #pragma omp parallel num_threads(T)
       {
         auto& c = cnt[omp_get_thread_num()];
-        const bool ok = scratch(space, [&] { c.assign(M - HS, 0); });
+        const bool ok = scratch(space, [&] { c.assign(M - H, 0); });
 #pragma omp for schedule(static)
         for (int32_t r = 0; r < X.n_rows; r++) {
           if (!ok) continue;
-          for (int64_t e = X.ptr[r + 1] - 1; e >= X.ptr[r] && X.idx[e] >= HS; e--) c[X.idx[e] - HS]++;
+          for (int64_t e = X.ptr[r + 1] - 1; e >= X.ptr[r] && X.idx[e] >= H; e--) c[X.idx[e] - H]++;
         }
       }
       if (space.oom.load()) return out_of_memory();
-      for (int32_t j = HS; j < M; j++) {
+      for (int32_t j = H; j < M; j++) {
         int64_t run = cptr[j];
-        for (int t = 0; t < T; t++) { int64_t n = cnt[t][j - HS]; cnt[t][j - HS] = run; run += n; }
+        for (int t = 0; t < T; t++) { int64_t n = cnt[t][j - H]; cnt[t][j - H] = run; run += n; }
         cptr[j + 1] = run;
       }
       crow.resize(cptr[M]);
@@ -1091,8 +902,8 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
         if (!exact) {
 #pragma omp for schedule(static)
           for (int32_t r = 0; r < X.n_rows; r++)
-            for (int64_t e = X.ptr[r + 1] - 1; e >= X.ptr[r] && X.idx[e] >= HS; e--) {
-              int64_t o = c[X.idx[e] - HS]++;
+            for (int64_t e = X.ptr[r + 1] - 1; e >= X.ptr[r] && X.idx[e] >= H; e--) {
+              int64_t o = c[X.idx[e] - H]++;
               crow[o] = r;
               if (has_val) cval[o] = X.val[e];
               if (wide) cival[o] = X.ival[e];
@@ -1102,8 +913,8 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
           const bool narrow = !X.xval.empty();
 #pragma omp for schedule(static)
           for (int32_t r = 0; r < X.n_rows; r++)
-            for (int64_t e = X.ptr[r + 1] - 1; e >= X.ptr[r] && X.idx[e] >= HS; e--) {
-              int64_t o = c[X.idx[e] - HS]++;
+            for (int64_t e = X.ptr[r + 1] - 1; e >= X.ptr[r] && X.idx[e] >= H; e--) {
+              int64_t o = c[X.idx[e] - H]++;
               crow[o] = r;
               if (narrow) cxval[o] = X.xval[e];
               else cxval_wide[o] = X.xval_wide[e];
@@ -1114,9 +925,7 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
     S_.t_colidx = now_s() - tc;
   }
 
-  const int HH = opt.hl_frontier > 0 ? std::min(opt.hl_frontier, H) : H;
-  const bool hl_on =
-      TESSERA_GRID && opt.hl && !has_val && !general && !pairs_on && !cross && !sim && HH > 0 && H < M;
+  const bool hl_on = TESSERA_GRID && opt.hl && !has_val && !general && !cross && !sim && H > 0 && H < M;
 #ifdef TESSERA_HL_PROFILE
   std::vector<std::array<uint64_t, 8>> hprof(T);
 #define HP_MARK(t) const uint64_t t = __rdtsc()
@@ -1131,7 +940,7 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
 #if TESSERA_ISA_AMX
     if (!amx_permission()) throw std::runtime_error("tessera: AMX permission denied");
 #endif
-    const int HW = (HH + 63) / 64;
+    const int HW = (H + 63) / 64;
     BigBuf HB_buf(big_zeroed(((size_t)X.n_rows + 1) * HW * 8, T));
     uint64_t* HB = (uint64_t*)HB_buf.get();
 #ifdef TESSERA_HL_PROFILE
@@ -1139,24 +948,8 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
 #endif
 #pragma omp parallel for num_threads(T) schedule(static)
     for (int32_t r = 0; r < X.n_rows; r++)
-      for (int64_t e = X.ptr[r]; e < X.ptr[r + 1] && X.idx[e] < HH; e++)
+      for (int64_t e = X.ptr[r]; e < X.ptr[r + 1] && X.idx[e] < H; e++)
         HB[(size_t)r * HW + (X.idx[e] >> 6)] |= 1ull << (X.idx[e] & 63);
-    std::vector<int32_t> lperm(M - H);
-    for (int32_t j = H; j < M; j++) lperm[j - H] = j;
-    if (opt.hl_order) {
-      std::vector<std::pair<uint64_t, int32_t>> kj(M - H);
-#pragma omp parallel for num_threads(T) schedule(dynamic, 256)
-      for (int32_t j = H; j < M; j++) {
-        uint32_t m1 = ~0u, m2 = ~0u;
-        for (int64_t o = cptr[j]; o < cptr[j + 1]; o++) {
-          m1 = std::min(m1, mh((uint32_t)crow[o], 0x9E3779B97F4A7C15ull));
-          m2 = std::min(m2, mh((uint32_t)crow[o], 0xD6E8FEB86659FD93ull));
-        }
-        kj[j - H] = {(uint64_t)m1 << 32 | m2, j};
-      }
-      tessera_par::sort(kj.begin(), kj.end());
-      for (size_t q = 0; q < kj.size(); q++) lperm[q] = kj[q].second;
-    }
     S_.t_hl_build = now_s() - th;
     const int64_t nbatch = (M - H + 15) / 16;
 #ifdef TESSERA_HL_PROFILE
@@ -1166,8 +959,7 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
     int64_t maxr = 0;
     for (int64_t bi = 0; bi < nbatch; bi++) {
       const int32_t q0 = (int32_t)bi * 16, jn = std::min<int32_t>(16, M - H - q0);
-      int64_t c = 0;
-      for (int jj = 0; jj < jn; jj++) c += cptr[lperm[q0 + jj] + 1] - cptr[lperm[q0 + jj]];
+      const int64_t c = cptr[H + q0 + jn] - cptr[H + q0];
       maxr = std::max(maxr, std::min<int64_t>(c, X.n_rows));
     }
     const int64_t maxk = (maxr + 63) / 64 * 64;
@@ -1195,14 +987,14 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
       for (int64_t bi = 0; bi < nbatch; bi++) {
         if (!ok || stop(tid)) continue;
         const int32_t q0 = (int32_t)bi * 16, jn = std::min<int32_t>(16, M - H - q0);
-        const int32_t* bj = lperm.data() + q0;
+        const int32_t lj = H + q0;
         HP_MARK(c0);
         R.clear();
         memb.clear();
         for (int jj = 0; jj < jn; jj++)
-          for (int64_t o = cptr[bj[jj]]; o < cptr[bj[jj] + 1]; o++) {
+          for (int64_t o = cptr[lj + jj]; o < cptr[lj + jj + 1]; o++) {
             const int32_t r = crow[o];
-            if (X.idx[X.ptr[r]] >= HH) continue;
+            if (X.idx[X.ptr[r]] >= H) continue;
             if (slot[r] < 0) { slot[r] = R.size(); R.push_back(r); memb.push_back(0); }
             memb[slot[r]] |= (uint16_t)(1u << jj);
           }
@@ -1295,11 +1087,11 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
           GT_STORE(3, cb + 768, 64);
           for (int c = 0; c < 64; c++) {
             const int32_t i = g * 64 + c;
-            if (i >= HH) break;
+            if (i >= H) break;
             const __m512i row = _mm512_load_si512(cb + c * 16);
             for (uint32_t m = _mm512_test_epi32_mask(row, row) & ((1u << jn) - 1); m; m &= m - 1) {
               const int jj = __builtin_ctz(m);
-              emit(tid, ck, i, bj[jj], (uint32_t)cb[c * 16 + jj]);
+              emit(tid, ck, i, lj + jj, (uint32_t)cb[c * 16 + jj]);
             }
           }
           HP_MARK(e1);
@@ -1332,7 +1124,7 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
   }
 #endif
 
-  if (opt.sparse && cross && !exact && HS < X.n_cols) {
+  if (cross && !exact && H < X.n_cols) {
     double t3 = now_s();
     std::vector<int64_t> rb((size_t)X.n_rows * 3);
 #pragma omp parallel for num_threads(T) schedule(static)
@@ -1359,7 +1151,7 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
       Checksum& ck = part[tid];
       uint64_t np = 0;
 #pragma omp for schedule(dynamic, 16)
-      for (int32_t j = std::max(HS, CHX); j < M; j++) {
+      for (int32_t j = std::max(H, CHX); j < M; j++) {
         if (!ok || stop(tid)) continue;
         for (int64_t o = cptr[j]; o < cptr[j + 1]; o++) {
           const int32_t r = crow[o];
@@ -1408,14 +1200,14 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
     S_.t_sparse = now_s() - t3;
   }
 
-  if (opt.sparse && !cross && !exact && HS < X.n_cols) {
+  if (!cross && !exact && H < X.n_cols) {
     double t3 = now_s();
     std::vector<int64_t> lstart;
     if (hl_on) {
       lstart.resize(X.n_rows);
 #pragma omp parallel for num_threads(T) schedule(static)
       for (int32_t r = 0; r < X.n_rows; r++)
-        lstart[r] = std::lower_bound(X.idx.begin() + X.ptr[r], X.idx.begin() + X.ptr[r + 1], HH) - X.idx.begin();
+        lstart[r] = std::lower_bound(X.idx.begin() + X.ptr[r], X.idx.begin() + X.ptr[r + 1], H) - X.idx.begin();
     }
     std::vector<uint64_t> prod(T, 0);
     if (general) {
@@ -1477,11 +1269,10 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
       Checksum& ck = part[tid];
       uint64_t np = 0;
 #pragma omp for schedule(dynamic, 16)
-      for (int32_t j = HS; j < M; j++) {
+      for (int32_t j = H; j < M; j++) {
         if (!ok || stop(tid)) continue;
         uint64_t diag = 0;
-        int32_t istart = j < H ? S * fpre[j / S] : 0;
-        if (opt.sim_lo) istart = std::max(istart, opt.sim_lo[j]);
+        const int32_t istart = opt.sim_lo ? std::max(0, opt.sim_lo[j]) : 0;
         for (int64_t o = cptr[j]; o < cptr[j + 1]; o++) {
           int32_t r = crow[o];
           uint64_t vj = wide ? cival[o] : has_val ? cval[o] : 1;
@@ -1499,7 +1290,7 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
         }
         for (int32_t i : touched) { emit(tid, ck, i, j, acc[i]); acc[i] = 0; }
         touched.clear();
-        if (diag && (j >= H || fpre[j / S] <= j / S)) emit(tid, ck, j, j, diag);
+        if (diag) emit(tid, ck, j, j, diag);
       }
       prod[tid] = np;
     }
@@ -1508,7 +1299,7 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
     S_.t_sparse = now_s() - t3;
   }
 
-  if (opt.sparse && exact && HS < X.n_cols) {
+  if (exact && H < X.n_cols) {
     double t3 = now_s();
     std::vector<int64_t> rb(cross ? (size_t)X.n_rows * 3 : 0);
     if (cross) {
@@ -1564,7 +1355,7 @@ Checksum xtx(const Csr& X, const Options& opt, Stats* st) {
           }
         };
 #pragma omp for schedule(dynamic, 16)
-        for (int32_t j = std::max(HS, CHX); j < M; j++) {
+        for (int32_t j = std::max(H, CHX); j < M; j++) {
           if (!ok || stop(tid)) continue;
           U diag = 0;
           for (int64_t o = cptr[j]; o < cptr[j + 1]; o++) {
@@ -1659,6 +1450,16 @@ static RowList flagged_rows(const std::vector<uint8_t>& flag, int T) {
   return out;
 }
 
+static int64_t model_sample_step(int64_t nchunks) {
+  int64_t want = 4096;
+  if (const char* e = getenv("TESSERA_MODEL_SAMPLE")) {
+    char* end = nullptr;
+    const long long v = strtoll(e, &end, 10);
+    if (end != e && *end == '\0' && v >= 0) want = v;
+  }
+  return want == 0 ? 1 : std::max<int64_t>(1, nchunks / want);
+}
+
 static void frontier_grid(int M, int* lo, int* hi) {
   *lo = 512;
   *hi = 1 << 16;
@@ -1730,7 +1531,7 @@ int choose_frontier_cross(const Csr& X, const std::vector<uint8_t>& side, int T,
   }
   const RowList rows = flagged_rows(both, T);
   const int64_t nchunks = (rows.size() + KC - 1) / KC;
-  const int64_t step = std::max<int64_t>(1, nchunks / 4096);
+  const int64_t step = model_sample_step(nchunks);
   const int NW = (HMAX + 1023) / 1024;
   std::vector<std::vector<double>> tdl(T, std::vector<double>(NC, 0.0));
   std::vector<std::vector<uint64_t>> bw0(T, std::vector<uint64_t>(NW)), bw1(T, std::vector<uint64_t>(NW));
@@ -1832,7 +1633,7 @@ int choose_frontier(const Csr& X, int T, const CostModel& cm, std::string* log, 
   const RowList rows = flagged_rows(qual, T);
   MODEL_PHASE();
   const int64_t nchunks = (rows.size() + KC - 1) / KC;
-  const int64_t step = std::max<int64_t>(1, nchunks / 4096);
+  const int64_t step = model_sample_step(nchunks);
   const int NW = (cand.back() + 1023) / 1024;
   std::vector<double> tdp(NC, 0.0);
   std::vector<std::vector<double>> tdl(T, std::vector<double>(NC, 0.0));
@@ -1872,11 +1673,16 @@ int choose_frontier(const Csr& X, int T, const CostModel& cm, std::string* log, 
     else
       t += cm.sparse_product * (ptot - ph[q]);
     if (log) {
-      snprintf(buf, sizeof buf, "H %d tdpbuud %.3g heavy %.3g hl_rows %.3g ll %.3g grid_rows %.3g grid_nnz %.3g model %.3f s\n",
+      snprintf(buf, sizeof buf, "H %d tdpbuud %.6g heavy %.6g hl_rows %.6g ll %.6g grid_rows %.6g grid_nnz %.6g model %.4f s\n",
                cand[q], tdp[q], ph[q], lr[q], pll[q], gr[q], gz[q], t);
       *log += buf;
     }
     if (t < bestT) { bestT = t; best = cand[q]; }
+  }
+  if (log) {
+    snprintf(buf, sizeof buf, "tile sample: %lld of %lld chunks of %d rows\n", (long long)((nchunks + step - 1) / step),
+             (long long)nchunks, KC);
+    *log += buf;
   }
 #ifdef TESSERA_MODEL_PROFILE
   MODEL_PHASE();

@@ -2,24 +2,22 @@
 
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
-#include "duckdb/common/file_system.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
-#include "duckdb/common/string_util.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "tessera.hpp"
 #include "query.hpp"
 
-#include <omp.h>
 #include <time.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 
@@ -34,6 +32,18 @@ static double TesseraNow() {
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
+
+struct TesseraPhaseTimer {
+	std::atomic<int64_t> *ns;
+	double t0;
+	explicit TesseraPhaseTimer(std::atomic<int64_t> *ns) : ns(ns), t0(ns ? TesseraNow() : 0) {
+	}
+	~TesseraPhaseTimer() {
+		if (ns) {
+			ns->fetch_add((int64_t)((TesseraNow() - t0) * 1e9), std::memory_order_relaxed);
+		}
+	}
+};
 
 LogicalTessera::LogicalTessera(unique_ptr<LogicalAggregate> agg_op_p, unique_ptr<LogicalOperator> child,
                                TesseraPlanInfo info_p)
@@ -63,21 +73,17 @@ void LogicalTessera::ResolveTypes() {
 }
 
 PhysicalOperator &LogicalTessera::CreatePlan(ClientContext &context, PhysicalPlanGenerator &generator) {
-	auto bindings = children[0]->GetColumnBindings();
-	auto find = [&](const ColumnBinding &b) -> idx_t {
-		for (idx_t i = 0; i < bindings.size(); i++) {
-			if (bindings[i] == b) {
-				return i;
-			}
-		}
-		throw InternalException("tessera: column binding not found in the scan output");
-	};
 	TesseraPlanInfo resolved = info;
-	if (info.cross) {
-		resolved.k_pos = 1;
-		resolved.x_pos = 2;
-		resolved.v_pos = info.has_value ? 4 : DConstants::INVALID_INDEX;
-	} else {
+	if (!info.cross) {
+		auto bindings = children[0]->GetColumnBindings();
+		auto find = [&](const ColumnBinding &b) -> idx_t {
+			for (idx_t i = 0; i < bindings.size(); i++) {
+				if (bindings[i] == b) {
+					return i;
+				}
+			}
+			throw InternalException("tessera: column binding not found in the scan output");
+		};
 		auto pos = [&](idx_t e, const ColumnBinding &dflt) -> idx_t {
 			if (expressions.empty()) {
 				return find(dflt);
@@ -115,16 +121,26 @@ public:
 	std::vector<std::vector<double>> sum_v[2];
 	std::vector<std::vector<int64_t>> sum_iv[2];
 	std::vector<uint64_t> sum_null[2];
+	std::vector<uint8_t> k_null;
+	vector<int64_t> f[2];
 	bool null_x = false, bad_v = false;
 	tessera::StrDict kd, xd, yd;
+	std::vector<tessera::StrDict> sd;
+};
+
+struct TesseraKeyTable {
+	std::vector<uint64_t> words;
+	idx_t width = 0;
 };
 
 class TesseraGlobalSink : public GlobalSinkState {
 public:
 	mutex lock;
+	TesseraKeyTable keys[2];
 	std::vector<std::unique_ptr<tessera::QueryPart>> parts, parts_y;
 	bool null_x = false, bad_v = false;
 	tessera::StrDict kd, xd, yd;
+	std::vector<tessera::StrDict> sd;
 	vector<uint8_t> side;
 	vector<int64_t> orig;
 	std::vector<tessera::Cells> out;
@@ -136,11 +152,28 @@ public:
 	bool general = false;
 	bool wide = false;
 	int threads = 1;
+	bool verbose = false;
+	double t_start = 0;
+	std::atomic<int64_t> sink_ns {0};
+	~TesseraGlobalSink() override {
+		if (verbose) {
+			const double t0 = TesseraNow();
+			out.clear();
+			out.shrink_to_fit();
+			out2.clear();
+			out2.shrink_to_fit();
+			sums.clear();
+			sums.shrink_to_fit();
+			fprintf(stderr, "tessera: adapter: release %.3f s\n", TesseraNow() - t0);
+		}
+	}
 };
 
 unique_ptr<GlobalSinkState> PhysicalTessera::GetGlobalSinkState(ClientContext &context) const {
 	auto g = make_uniq<TesseraGlobalSink>();
 	g->threads = (int)TaskScheduler::GetScheduler(context).NumberOfThreads();
+	g->verbose = getenv("TESSERA_VERBOSE") != nullptr;
+	g->t_start = TesseraNow();
 	return std::move(g);
 }
 
@@ -225,23 +258,34 @@ static void AppendInt64V(ClientContext &ctx, Vector &vec, idx_t n, const vector<
 		return;
 	}
 	Vector tmp(LogicalType::BIGINT, n);
-	Vector *src = &vec;
-	if (vec.GetType().id() != LogicalTypeId::BIGINT) {
-		VectorOperations::Cast(ctx, vec, tmp, n);
-		src = &tmp;
-	}
+	Vector *src = AsBigint(ctx, vec, n, tmp);
 	UnifiedVectorFormat f;
 	src->ToUnifiedFormat(f);
 	auto d = UnifiedVectorFormat::GetData<int64_t>(f);
 	for (idx_t r = 0; r < n; r++) {
 		if (keep[r]) {
 			auto idx = f.sel->get_index(r);
-			if (!f.validity.RowIsValid(idx)) {
-				bad = true;
-			}
-			dst.push_back(d[idx]);
+			const bool valid = f.validity.RowIsValid(idx);
+			bad = bad || !valid;
+			dst.push_back(valid ? d[idx] : 0);
 		}
 	}
+}
+
+static int64_t DoubleKey(double x) {
+	if (x == 0.0) {
+		x = 0.0;
+	} else if (std::isnan(x)) {
+		x = std::numeric_limits<double>::quiet_NaN();
+	}
+	int64_t k;
+	memcpy(&k, &x, sizeof k);
+	return k;
+}
+
+static int64_t DoubleOrderKey(double x) {
+	const int64_t k = DoubleKey(x);
+	return k >= 0 ? k : k ^ std::numeric_limits<int64_t>::max();
 }
 
 static void KeptNulls(Vector &vec, idx_t n, const vector<bool> &keep, vector<uint8_t> &dst) {
@@ -323,7 +367,8 @@ static void SinkCross(ExecutionContext &context, const TesseraPlanInfo &info, Da
 	const idx_t nk = info.nk, nx = info.general_cross ? info.xcols.size() : 1,
 	            ny = info.general_cross ? info.ycols.size() : 1;
 	const idx_t x0 = 1 + nk, y0 = x0 + nx, v0 = y0 + ny;
-	vector<bool> keep0(n, false), keep1(n, false);
+	vector<bool> keep0(n, false), keep1(n, false), keepn(n, false);
+	bool null_keys = false;
 	UnifiedVectorFormat sf;
 	chunk.data[0].ToUnifiedFormat(sf);
 	vector<UnifiedVectorFormat> cf(v0);
@@ -334,15 +379,24 @@ static void SinkCross(ExecutionContext &context, const TesseraPlanInfo &info, Da
 		return cf[c].validity.RowIsValid(cf[c].sel->get_index(r));
 	};
 	auto side = UnifiedVectorFormat::GetData<int32_t>(sf);
+	const idx_t nrf = info.row_ops.size();
+	const idx_t fc = chunk.ColumnCount() - nrf;
+	vector<UnifiedVectorFormat> ff(nrf);
+	for (idx_t c = 0; c < nrf; c++) {
+		chunk.data[fc + c].ToUnifiedFormat(ff[c]);
+	}
 	for (idx_t r = 0; r < n; r++) {
 		bool key_ok = true;
 		for (idx_t c = 1; c < x0; c++) {
 			key_ok = key_ok && valid(c, r);
 		}
-		if (!key_ok) {
-			continue;
+		for (idx_t c = 0; c < nrf; c++) {
+			key_ok = key_ok && ff[c].validity.RowIsValid(ff[c].sel->get_index(r));
 		}
 		const bool second = side[sf.sel->get_index(r)] != 0;
+		if (!key_ok && (!info.outer || second)) {
+			continue;
+		}
 		bool group_ok = true;
 		for (idx_t c = second ? y0 : x0; c < (second ? v0 : y0); c++) {
 			group_ok = group_ok && (valid(c, r) || (info.general_cross && (second ? info.ycols[c - y0] : info.xcols[c - x0]).nullable));
@@ -351,7 +405,8 @@ static void SinkCross(ExecutionContext &context, const TesseraPlanInfo &info, Da
 			l.null_x = true;
 			continue;
 		}
-		(second ? keep1 : keep0)[r] = true;
+		(!key_ok ? keepn : second ? keep1 : keep0)[r] = true;
+		null_keys = null_keys || !key_ok;
 	}
 	vector<bool> xstrs, ystrs, xnulls, ynulls;
 	for (auto &c : info.xcols) {
@@ -362,14 +417,42 @@ static void SinkCross(ExecutionContext &context, const TesseraPlanInfo &info, Da
 		ystrs.push_back(c.str);
 		ynulls.push_back(c.nullable);
 	}
-	for (idx_t s = 0; s < 2; s++) {
-		auto &keep = s ? keep1 : keep0;
-		if (nk > 1) {
+	for (idx_t pass = 0; pass < (null_keys ? 3 : 2); pass++) {
+		const idx_t s = pass == 1 ? 1 : 0;
+		auto &keep = pass == 2 ? keepn : s ? keep1 : keep0;
+		if (pass == 2) {
+			const size_t kept = (size_t)std::count(keep.begin(), keep.end(), true);
+			l.k_null.resize(l.k.size(), 0);
+			l.k.insert(l.k.end(), kept, 0);
+			l.k_null.insert(l.k_null.end(), kept, 1);
+		} else if (nk > 1) {
 			AppendTupleCodes(context.client, chunk, 1, nk, info.k_strs, n, keep, l.kd, s ? l.k2 : l.k);
 		} else if (info.k_str) {
 			AppendCodes(chunk.data[1], n, keep, l.kd, s ? l.k2 : l.k);
 		} else {
 			AppendInt64(context.client, chunk.data[1], n, keep, s ? l.k2 : l.k);
+		}
+		if (nrf && pass == 2) {
+			l.f[0].insert(l.f[0].end(), (size_t)std::count(keep.begin(), keep.end(), true) * nrf, 0);
+		} else if (nrf) {
+			vector<vector<int64_t>> cols(nrf);
+			for (idx_t c = 0; c < nrf; c++) {
+				if (info.row_doubles[c]) {
+					vector<double> dv;
+					bool ignored = false;
+					AppendDouble(context.client, chunk.data[fc + c], n, keep, dv, ignored);
+					for (double x : dv) {
+						cols[c].push_back(DoubleOrderKey(x));
+					}
+				} else {
+					AppendInt64(context.client, chunk.data[fc + c], n, keep, cols[c]);
+				}
+			}
+			for (size_t i = 0; i < cols[0].size(); i++) {
+				for (idx_t c = 0; c < nrf; c++) {
+					l.f[s].push_back(cols[c][i]);
+				}
+			}
 		}
 		const idx_t g0 = s ? y0 : x0, ng = s ? ny : nx;
 		if (info.general_cross && TesseraPlanInfo::Tuples(s ? info.ycols : info.xcols)) {
@@ -403,6 +486,9 @@ static void SinkCross(ExecutionContext &context, const TesseraPlanInfo &info, Da
 					} else {
 						l.sum_v[s][m].insert(l.sum_v[s][m].end(), kept, 1.0);
 					}
+					if (!info.sum_nulls) {
+						continue;
+					}
 					if (ms.null_like >= 0) {
 						const uint64_t like = 1ull << ms.null_like;
 						for (size_t q = 0; q < kept; q++) {
@@ -432,13 +518,52 @@ static void SinkCross(ExecutionContext &context, const TesseraPlanInfo &info, Da
 					}
 					return false;
 				};
+				if (ms.text && nf != 0) {
+					auto &d = l.sum_iv[s][m];
+					l.sd.resize(info.sums.size());
+					UnifiedVectorFormat sf;
+					chunk.data[first].ToUnifiedFormat(sf);
+					auto strs = UnifiedVectorFormat::GetData<string_t>(sf);
+					size_t q = 0;
+					for (idx_t r = 0; r < n; r++) {
+						if (!keep[r]) {
+							continue;
+						}
+						const idx_t i = sf.sel->get_index(r);
+						if (sf.validity.RowIsValid(i)) {
+							d.push_back(l.sd[m].code(strs[i].GetData(), strs[i].GetSize()));
+						} else {
+							d.push_back(0);
+							if (info.sum_nulls) {
+								mk[q] |= bit;
+							} else {
+								l.bad_v = true;
+							}
+						}
+						q++;
+					}
+					continue;
+				}
 				if (ms.v_int) {
 					auto &d = l.sum_iv[s][m];
 					if (nf == 0) {
 						d.insert(d.end(), kept, 1);
 					} else {
 						vector<int64_t> t;
-						AppendInt64V(context.client, chunk.data[first], n, keep, t, info.sum_nulls ? ignored : l.bad_v);
+						if (ms.fbits) {
+							vector<double> dv;
+							AppendDouble(context.client, chunk.data[first], n, keep, dv, info.sum_nulls ? ignored : l.bad_v);
+							for (double x : dv) {
+								t.push_back(DoubleKey(x));
+							}
+						} else {
+							AppendInt64V(context.client, chunk.data[first], n, keep, t, info.sum_nulls ? ignored : l.bad_v);
+						}
+						if (ms.square) {
+							for (auto &v : t) {
+								v *= v;
+							}
+						}
 						if (info.sum_nulls) {
 							for (size_t q = 0; q < kept; q++) {
 								if (is_null(q)) {
@@ -448,6 +573,12 @@ static void SinkCross(ExecutionContext &context, const TesseraPlanInfo &info, Da
 							}
 						}
 						d.insert(d.end(), t.begin(), t.end());
+					}
+					if (ms.null_or >= 0 && info.sum_nulls) {
+						const uint64_t like = 1ull << ms.null_or;
+						for (size_t q = 0; q < kept; q++) {
+							mk[q] |= mk[q] & like ? bit : 0;
+						}
 					}
 					continue;
 				}
@@ -484,6 +615,8 @@ static void SinkCross(ExecutionContext &context, const TesseraPlanInfo &info, Da
 
 SinkResultType PhysicalTessera::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
 	auto &l = input.local_state.Cast<TesseraLocalSink>();
+	auto &gs = input.global_state.Cast<TesseraGlobalSink>();
+	TesseraPhaseTimer timer(gs.verbose ? &gs.sink_ns : nullptr);
 	if (info.cross) {
 		SinkCross(context, info, chunk, l);
 		return SinkResultType::NEED_MORE_INPUT;
@@ -557,6 +690,12 @@ SinkCombineResultType PhysicalTessera::Combine(ExecutionContext &context, Operat
 	part_y->sum_iv = std::move(l.sum_iv[1]);
 	part->sum_null = std::move(l.sum_null[0]);
 	part_y->sum_null = std::move(l.sum_null[1]);
+	if (!l.k_null.empty()) {
+		l.k_null.resize(part->k.size(), 0);
+	}
+	part->k_null = std::move(l.k_null);
+	part->f = std::move(l.f[0]);
+	part_y->f = std::move(l.f[1]);
 	vector<int64_t> kmap, xmap, ymap;
 	{
 		lock_guard<mutex> guard(g.lock);
@@ -571,8 +710,10 @@ SinkCombineResultType PhysicalTessera::Combine(ExecutionContext &context, Operat
 		}
 	}
 	if (info.KDict()) {
-		for (auto &k : part->k) {
-			k = kmap[k];
+		for (size_t e = 0; e < part->k.size(); e++) {
+			if (part->k_null.empty() || !part->k_null[e]) {
+				part->k[e] = kmap[part->k[e]];
+			}
 		}
 		for (auto &k : part_y->k) {
 			k = kmap[k];
@@ -586,6 +727,25 @@ SinkCombineResultType PhysicalTessera::Combine(ExecutionContext &context, Operat
 	if (info.cross && info.YDict()) {
 		for (auto &y : part_y->x) {
 			y = ymap[y];
+		}
+	}
+	for (idx_t m = 0; m < l.sd.size(); m++) {
+		if (!info.sums[m].text) {
+			continue;
+		}
+		vector<int64_t> smap;
+		{
+			lock_guard<mutex> guard(g.lock);
+			g.sd.resize(info.sums.size());
+			for (size_t c = 0; c < l.sd[m].size(); c++) {
+				smap.push_back(g.sd[m].code(l.sd[m].str(c).data(), l.sd[m].str(c).size()));
+			}
+		}
+		auto &p = info.sums[m].factors[0] ? *part : *part_y;
+		for (size_t e = 0; p.sum_iv.size() > m && e < p.sum_iv[m].size(); e++) {
+			if (p.sum_null.empty() || !(p.sum_null[e] >> m & 1)) {
+				p.sum_iv[m][e] = smap[p.sum_iv[m][e]];
+			}
 		}
 	}
 	lock_guard<mutex> guard(g.lock);
@@ -636,9 +796,58 @@ static bool IntegerRange(const LogicalType &t, __int128 &lo, __int128 &hi) {
 	return true;
 }
 
+static void CompressKeys(ClientContext &ctx, const Expression &compress, const tessera::StrDict &dict, TesseraKeyTable &t) {
+	t.width = GetTypeIdSize(compress.GetReturnType().InternalType());
+	t.words.assign((dict.size() * t.width + 7) / 8, 0);
+	auto dst = reinterpret_cast<data_ptr_t>(t.words.data());
+	ExpressionExecutor ex(ctx, compress);
+	for (size_t c0 = 0; c0 < dict.size(); c0 += STANDARD_VECTOR_SIZE) {
+		const idx_t n = MinValue<idx_t>(STANDARD_VECTOR_SIZE, dict.size() - c0);
+		Vector strs(LogicalType::VARCHAR, STANDARD_VECTOR_SIZE);
+		auto sp = FlatVector::GetDataMutable<string_t>(strs);
+		for (idx_t r = 0; r < n; r++) {
+			const tessera::StrDict::Bytes s = dict.str((int64_t)(c0 + r));
+			sp[r] = StringVector::AddString(strs, s.data(), s.size());
+		}
+		DataChunk in;
+		in.InitializeEmpty({LogicalType::VARCHAR});
+		in.data[0].Reference(strs);
+		in.SetChildCardinality(n);
+		Vector res(compress.GetReturnType(), STANDARD_VECTOR_SIZE);
+		ex.ExecuteExpression(in, res);
+		res.Flatten();
+		memcpy(dst + c0 * t.width, FlatVector::GetData(res), n * t.width);
+	}
+}
+
+static void PrepareKeyTables(ClientContext &ctx, const TesseraPlanInfo &info, TesseraGlobalSink &g) {
+	if (info.general_cross || !(info.x_str || (info.cross && info.y_str))) {
+		return;
+	}
+	size_t cells = 0;
+	for (auto &c : g.out) {
+		cells += g.stride > 1 ? c.n / g.stride : tessera::cell_count(c, g.wide);
+	}
+	for (idx_t k = 0; k < 2; k++) {
+		const bool str = info.cross && k == 1 ? info.y_str : info.x_str;
+		const tessera::StrDict &dict = info.cross && k == 1 ? g.yd : g.xd;
+		const auto &compress = info.x_compress[k];
+		if (!str || !compress || compress->IsVolatile() || dict.size() == 0 || cells < dict.size()) {
+			continue;
+		}
+		const double t0 = TesseraNow();
+		CompressKeys(ctx, *compress, dict, g.keys[k]);
+		if (g.verbose) {
+			fprintf(stderr, "tessera: adapter: key table %llu of %zu strings, %llu bytes each, %.3f s\n",
+			        (unsigned long long)k, dict.size(), (unsigned long long)g.keys[k].width, TesseraNow() - t0);
+		}
+	}
+}
+
 SinkFinalizeType PhysicalTessera::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
                                            OperatorSinkFinalizeInput &input) const {
 	auto &g = input.global_state.Cast<TesseraGlobalSink>();
+	const double t_finalize = TesseraNow();
 	if (g.null_x || g.bad_v) {
 		throw InvalidInputException("tessera: a NULL %s appeared after the query was planned on a column without NULLs "
 		                            "(a prepared statement); prepare it again, or SET tessera_enabled = false",
@@ -652,6 +861,19 @@ SinkFinalizeType PhysicalTessera::Finalize(Pipeline &pipeline, Event &event, Cli
 			}
 		}
 	}
+	for (idx_t m = 0; m < g.sd.size(); m++) {
+		if (!info.sums[m].text) {
+			continue;
+		}
+		const vector<int64_t> perm = g.sd[m].finish();
+		for (auto &p : info.sums[m].factors[0] ? g.parts : g.parts_y) {
+			for (size_t e = 0; p->sum_iv.size() > m && e < p->sum_iv[m].size(); e++) {
+				if (p->sum_null.empty() || !(p->sum_null[e] >> m & 1)) {
+					p->sum_iv[m][e] = perm[p->sum_iv[m][e]];
+				}
+			}
+		}
+	}
 	tessera::QuerySpec q;
 	q.has_value = info.has_value;
 	q.distinct_keys = info.distinct_keys;
@@ -661,6 +883,52 @@ SinkFinalizeType PhysicalTessera::Finalize(Pipeline &pipeline, Event &event, Cli
 	q.group_topk = info.group_topk;
 	q.group_of = static_cast<tessera::GroupOf>(info.group_of);
 	q.many_pair_op = info.ManyPairOp();
+	q.many_row_ops = info.row_ops;
+	bool minmax = false;
+	for (auto &ts : info.sums) {
+		q.many_ops.push_back(ts.kind == TesseraSum::MIN ? 1 : ts.kind == TesseraSum::MAX ? 2 : 0);
+		minmax = minmax || q.many_ops.back() != 0;
+	}
+	if (!minmax) {
+		q.many_ops.clear();
+	}
+	bool combined = false;
+	for (auto &ts : info.sums) {
+		q.many_combine.push_back(ts.combine);
+		combined = combined || ts.combine != 0;
+	}
+	if (!combined) {
+		q.many_combine.clear();
+	}
+	bool counted = false;
+	for (auto &ts : info.sums) {
+		q.many_distinct.push_back(ts.distinct);
+		counted = counted || ts.distinct != 0;
+	}
+	if (!counted) {
+		q.many_distinct.clear();
+	}
+	if (info.outer) {
+		std::string none;
+		for (idx_t c = 0; c < info.ycols.size(); c++) {
+			const Value *v = c < info.outer_y.size() && !info.outer_y[c].IsNull() ? &info.outer_y[c] : nullptr;
+			none.push_back(v ? 1 : 0);
+			if (v && info.ycols[c].str) {
+				const string s = StringValue::Get(*v);
+				const uint32_t len = (uint32_t)s.size();
+				none.append((const char *)&len, sizeof len);
+				none.append(s);
+			} else if (v) {
+				const int64_t i = v->GetValue<int64_t>();
+				none.append((const char *)&i, sizeof i);
+			}
+		}
+		q.many_outer = true;
+		q.many_outer_group = g.yd.code(none.data(), none.size());
+		q.many_outer_null = info.outer_null;
+		q.many_outer_v = info.outer_v;
+		q.many_outer_iv = info.outer_iv;
+	}
 	q.similarity = static_cast<tessera::Similarity>(info.sim_measure);
 	q.min_sim = info.min_sim;
 	q.threads = g.threads;
@@ -745,11 +1013,12 @@ SinkFinalizeType PhysicalTessera::Finalize(Pipeline &pipeline, Event &event, Cli
 	for (idx_t m = 0; m < info.sums.size(); m++) {
 		auto &r = res.sums[m];
 		__int128 lo, hi;
-		if (!info.sums[m].v_int || !r.int_values) {
+		if (!info.sums[m].v_int || !r.int_values || info.sums[m].text) {
 			continue;
 		}
 		if (IntegerRange(info.sums[m].prod_type, lo, hi) && (r.prod_min < lo || r.prod_max > hi)) {
-			throw OutOfRangeException("Overflow in multiplication of %s (tessera: a product of two joined rows)!",
+			throw OutOfRangeException("Overflow in %s of %s (tessera: a value of two joined rows)!",
+			                          info.sums[m].combine == 0 ? "multiplication" : info.sums[m].combine == 1 ? "addition" : "subtraction",
 			                          TypeIdToString(info.sums[m].prod_type.InternalType()));
 		}
 		if (IntegerRange(info.sums[m].sum_type, lo, hi) && (r.cell_min < lo || r.cell_max > hi)) {
@@ -767,23 +1036,39 @@ SinkFinalizeType PhysicalTessera::Finalize(Pipeline &pipeline, Event &event, Cli
 	g.side = std::move(res.side);
 	g.out2 = std::move(res.out2);
 	g.general2 = res.general2;
+	PrepareKeyTables(context, info, g);
+	if (g.verbose) {
+		fprintf(stderr, "tessera: adapter: input %.3f s (in Sink %.3f thread-s on %d threads), run %.3f s\n",
+		        t_finalize - g.t_start, g.sink_ns.load() * 1e-9, g.threads, TesseraNow() - t_finalize);
+	}
 	return SinkFinalizeType::READY;
 }
 
 class TesseraGlobalSource : public GlobalSourceState {
 public:
-	explicit TesseraGlobalSource(TesseraGlobalSink &g, int threads) : threads(threads) {
+	explicit TesseraGlobalSource(TesseraGlobalSink &g, int threads) : threads(threads), verbose(g.verbose) {
 		for (uint32_t p = 0; p < g.out.size(); p++) {
 			const size_t n = g.stride > 1 ? g.out[p].n / g.stride : tessera::cell_count(g.out[p], g.wide);
 			for (size_t s = 0; s < n; s += BLOCK) {
 				blocks.push_back({p, s});
 			}
 		}
+		t_start = TesseraNow();
+	}
+	~TesseraGlobalSource() override {
+		if (verbose) {
+			fprintf(stderr, "tessera: adapter: output %.3f s (in the source %.3f thread-s on %d threads)\n",
+			        TesseraNow() - t_start, emit_ns.load() * 1e-9, threads);
+		}
 	}
 	static constexpr size_t BLOCK = STANDARD_VECTOR_SIZE / 2;
 	vector<std::pair<uint32_t, size_t>> blocks;
 	std::atomic<size_t> next {0};
+	std::atomic<bool> empty_row {false};
 	int threads;
+	bool verbose;
+	double t_start = 0;
+	std::atomic<int64_t> emit_ns {0};
 	idx_t MaxThreads() override {
 		return threads;
 	}
@@ -958,9 +1243,43 @@ static idx_t EmitRowsX(const tessera::Triple *cells, size_t s0, size_t s1, const
 	}
 }
 
+static inline string_t KeyString(Vector &strs, const tessera::StrDict::Bytes &s) {
+	return s.size() <= string_t::INLINE_LENGTH ? string_t(s.data(), (uint32_t)s.size())
+	                                           : StringVector::AddString(strs, s.data(), s.size());
+}
+
+template <class T>
+static void GatherKeysT(const TesseraKeyTable &t, const int64_t *c, idx_t row, Vector &out) {
+	const T *src = reinterpret_cast<const T *>(t.words.data());
+	T *dst = FlatVector::GetDataMutable<T>(out);
+	for (idx_t r = 0; r < row; r++) {
+		dst[r] = src[c[r]];
+	}
+}
+
+static void GatherKeys(const TesseraKeyTable &t, const int64_t *c, idx_t row, Vector &out) {
+	if (GetTypeIdSize(out.GetType().InternalType()) != t.width) {
+		throw InternalException("tessera: a key table of another width than its group column");
+	}
+	switch (out.GetType().InternalType()) {
+	case PhysicalType::UINT8:
+		return GatherKeysT<uint8_t>(t, c, row, out);
+	case PhysicalType::UINT16:
+		return GatherKeysT<uint16_t>(t, c, row, out);
+	case PhysicalType::UINT32:
+		return GatherKeysT<uint32_t>(t, c, row, out);
+	case PhysicalType::UINT64:
+		return GatherKeysT<uint64_t>(t, c, row, out);
+	case PhysicalType::UINT128:
+		return GatherKeysT<uhugeint_t>(t, c, row, out);
+	default:
+		throw InternalException("tessera: a compressed string key of an unsupported type");
+	}
+}
+
 static idx_t EmitStrings(ClientContext &ctx, const tessera::Triple *cells, size_t s0, size_t s1, const int64_t *orig,
                          const TesseraPlanInfo &info, bool general, bool wide, const tessera::StrDict &dict,
-                         DataChunk &chunk) {
+                         const TesseraKeyTable *keys, DataChunk &chunk) {
 	DataChunk codes;
 	vector<LogicalType> ct {LogicalType::BIGINT, LogicalType::BIGINT};
 	if (chunk.ColumnCount() == 3) {
@@ -975,11 +1294,14 @@ static idx_t EmitStrings(ClientContext &ctx, const tessera::Triple *cells, size_
 	}
 	for (idx_t g = 0; g < 2; g++) {
 		const int64_t *c = FlatVector::GetData<int64_t>(codes.data[g]);
+		if (keys[g].width) {
+			GatherKeys(keys[g], c, row, chunk.data[g]);
+			continue;
+		}
 		Vector strs(LogicalType::VARCHAR, STANDARD_VECTOR_SIZE);
 		auto sp = FlatVector::GetDataMutable<string_t>(strs);
 		for (idx_t r = 0; r < row; r++) {
-			const tessera::StrDict::Bytes s = dict.str(c[r]);
-			sp[r] = StringVector::AddString(strs, s.data(), s.size());
+			sp[r] = KeyString(strs, dict.str(c[r]));
 		}
 		if (!info.x_compress[g]) {
 			chunk.data[g].Reference(strs);
@@ -996,13 +1318,16 @@ static idx_t EmitStrings(ClientContext &ctx, const tessera::Triple *cells, size_
 }
 
 static void WriteGroup(ClientContext &ctx, Vector &out, const int64_t *val, idx_t row, bool str, const tessera::StrDict &dict,
-                       int64_t off, const shared_ptr<Expression> &compress) {
+                       int64_t off, const shared_ptr<Expression> &compress, const TesseraKeyTable &keys) {
+	if (str && keys.width) {
+		GatherKeys(keys, val, row, out);
+		return;
+	}
 	if (str) {
 		Vector strs(LogicalType::VARCHAR, STANDARD_VECTOR_SIZE);
 		auto sp = FlatVector::GetDataMutable<string_t>(strs);
 		for (idx_t r = 0; r < row; r++) {
-			const tessera::StrDict::Bytes s = dict.str(val[r]);
-			sp[r] = StringVector::AddString(strs, s.data(), s.size());
+			sp[r] = KeyString(strs, dict.str(val[r]));
 		}
 		if (!compress) {
 			out.Reference(strs);
@@ -1047,7 +1372,8 @@ static void WriteAgg(const tessera::Triple *cells, size_t s0, size_t s1, AT *ag)
 
 static idx_t EmitCross(ClientContext &ctx, const tessera::Triple *cells, size_t s0, size_t s1, const int64_t *orig,
                        const uint8_t *side, const TesseraPlanInfo &info, bool general, bool wide,
-                       const tessera::StrDict &xd, const tessera::StrDict &yd, DataChunk &chunk) {
+                       const tessera::StrDict &xd, const tessera::StrDict &yd, const TesseraKeyTable *keys,
+                       DataChunk &chunk) {
 	int64_t xv[STANDARD_VECTOR_SIZE], yv[STANDARD_VECTOR_SIZE];
 	const idx_t row = s1 - s0;
 	for (size_t q = s0; q < s1; q++) {
@@ -1056,8 +1382,8 @@ static idx_t EmitCross(ClientContext &ctx, const tessera::Triple *cells, size_t 
 		xv[q - s0] = orig[sw ? t.j : t.i];
 		yv[q - s0] = orig[sw ? t.i : t.j];
 	}
-	WriteGroup(ctx, chunk.data[0], xv, row, info.x_str, xd, info.x_off[0], info.x_compress[0]);
-	WriteGroup(ctx, chunk.data[1], yv, row, info.y_str, yd, info.x_off[1], info.x_compress[1]);
+	WriteGroup(ctx, chunk.data[0], xv, row, info.x_str, xd, info.x_off[0], info.x_compress[0], keys[0]);
+	WriteGroup(ctx, chunk.data[1], yv, row, info.y_str, yd, info.x_off[1], info.x_compress[1], keys[1]);
 	auto &a = chunk.data[2];
 	if (wide) {
 		switch (a.GetType().InternalType()) {
@@ -1187,7 +1513,7 @@ static idx_t EmitCrossGeneral(ClientContext &ctx, const tessera::Triple *cells, 
                               const uint8_t *side, const TesseraPlanInfo &info, bool general, bool wide,
                               const tessera::StrDict &xd, const tessera::StrDict &yd, DataChunk &chunk,
                               const __int128 *sums, bool general2, const std::vector<tessera::QueryResult::SumResult> &many,
-                              size_t stride, size_t null_at) {
+                              size_t stride, size_t null_at, const std::vector<tessera::StrDict> &sd) {
 	using Val = ItemVal;
 	const idx_t nx = info.xcols.size(), ny = info.ycols.size();
 	const bool xdict = info.XDict(), ydict = info.symmetric ? xdict : info.YDict();
@@ -1313,11 +1639,39 @@ static idx_t EmitCrossGeneral(ClientContext &ctx, const tessera::Triple *cells, 
 						FlatVector::SetNull(out, r, true);
 						continue;
 					}
+					if (ts.kind == TesseraSum::STAT) {
+						auto wide = [&](idx_t k) {
+							const tessera::Triple *u = cells + stride * qs[r] + many[k].at;
+							return (__int128)(((unsigned __int128)u[1].s << 64) | u[0].s);
+						};
+						__int128 sv[5];
+						sv[0] = wide(ts.stat <= 4 ? si : ts.st[0]);
+						sv[1] = wide(ts.st[1]);
+						if (ts.stat >= 5) {
+							sv[2] = wide(ts.st[2]);
+							sv[3] = wide(ts.st[3]);
+							sv[4] = wide(si);
+						}
+						const int64_t n = (int64_t)cells[stride * qs[r] + many[ts.div].at].s;
+						double v = 0;
+						const int st = tessera::stat_value(ts.stat, n, sv, &v);
+						if (st == 1) {
+							FlatVector::SetNull(out, r, true);
+						} else {
+							FlatVector::GetDataMutable<double>(out)[r] = st == 2 ? std::numeric_limits<double>::quiet_NaN() : v;
+						}
+						continue;
+					}
 					if (ts.kind == TesseraSum::AVG) {
 						const auto &dm = many[ts.div];
 						const int64_t n = (int64_t)cells[stride * qs[r] + dm.at].s;
 						const __int128 v = ts.v_int ? (__int128)(((unsigned __int128)t[1].s << 64) | t[0].s) : (__int128)t[0].s;
 						FlatVector::GetDataMutable<double>(out)[r] = AverageOf(ts.avg_input, v, n, !ts.v_int);
+						continue;
+					}
+					if (ts.text) {
+						const auto str = sd[si].str((int64_t)t[0].s);
+						FlatVector::GetDataMutable<string_t>(out)[r] = StringVector::AddString(out, str.data(), str.size());
 						continue;
 					}
 					switch (out.GetType().InternalType()) {
@@ -1326,6 +1680,15 @@ static idx_t EmitCrossGeneral(ClientContext &ctx, const tessera::Triple *cells, 
 						break;
 					case PhysicalType::INT128:
 						FlatVector::GetDataMutable<hugeint_t>(out)[r] = hugeint_t((int64_t)t[1].s, t[0].s);
+						break;
+					case PhysicalType::INT32:
+						FlatVector::GetDataMutable<int32_t>(out)[r] = (int32_t)(int64_t)t[0].s;
+						break;
+					case PhysicalType::INT16:
+						FlatVector::GetDataMutable<int16_t>(out)[r] = (int16_t)(int64_t)t[0].s;
+						break;
+					case PhysicalType::INT8:
+						FlatVector::GetDataMutable<int8_t>(out)[r] = (int8_t)(int64_t)t[0].s;
 						break;
 					default:
 						memcpy(&FlatVector::GetDataMutable<double>(out)[r], &t[0].s, sizeof(double));
@@ -1387,8 +1750,20 @@ SourceResultType PhysicalTessera::GetDataInternal(ExecutionContext &context, Dat
                                                   OperatorSourceInput &input) const {
 	auto &g = sink_state->Cast<TesseraGlobalSink>();
 	auto &src = input.global_state.Cast<TesseraGlobalSource>();
+	TesseraPhaseTimer timer(src.verbose ? &src.emit_ns : nullptr);
 	size_t b = src.next.fetch_add(1);
 	if (b >= src.blocks.size()) {
+		if (!info.scalar_zero.empty() && src.blocks.empty() && !src.empty_row.exchange(true)) {
+			for (idx_t c = 0; c < chunk.ColumnCount(); c++) {
+				if (c < info.scalar_zero.size() && info.scalar_zero[c]) {
+					FlatVector::GetDataMutable<int64_t>(chunk.data[c])[0] = 0;
+				} else {
+					FlatVector::SetNull(chunk.data[c], 0, true);
+				}
+			}
+			chunk.SetChildCardinality(1);
+			return SourceResultType::HAVE_MORE_OUTPUT;
+		}
 		chunk.SetChildCardinality(0);
 		return SourceResultType::FINISHED;
 	}
@@ -1402,8 +1777,9 @@ SourceResultType PhysicalTessera::GetDataInternal(ExecutionContext &context, Dat
 		row = info.general_cross
 		          ? EmitCrossGeneral(context.client, c, s0, s1, orig, g.side.data(), info, g.general, g.wide, g.xd, g.yd, chunk,
 		                             info.two && info.sums.empty() ? g.out2[src.blocks[b].first].data() : nullptr, g.general2,
-		                             g.sums, g.stride, g.null_at)
-		          : EmitCross(context.client, c, s0, s1, orig, g.side.data(), info, g.general, g.wide, g.xd, g.yd, chunk);
+		                             g.sums, g.stride, g.null_at, g.sd)
+		          : EmitCross(context.client, c, s0, s1, orig, g.side.data(), info, g.general, g.wide, g.xd, g.yd, g.keys,
+		                      chunk);
 		chunk.SetChildCardinality(row);
 		return SourceResultType::HAVE_MORE_OUTPUT;
 	}
@@ -1411,7 +1787,7 @@ SourceResultType PhysicalTessera::GetDataInternal(ExecutionContext &context, Dat
 		throw InternalException("tessera: group columns of different physical types");
 	}
 	if (info.x_str) {
-		row = EmitStrings(context.client, c, s0, s1, orig, info, g.general, g.wide, g.xd, chunk);
+		row = EmitStrings(context.client, c, s0, s1, orig, info, g.general, g.wide, g.xd, g.keys, chunk);
 		chunk.SetChildCardinality(row);
 		return SourceResultType::HAVE_MORE_OUTPUT;
 	}

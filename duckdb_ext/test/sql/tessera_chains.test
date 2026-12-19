@@ -1,0 +1,206 @@
+require tessera
+
+statement ok
+SET tessera_min_expansion = 0;
+
+statement ok
+SET tessera_min_expansion_cross = 0;
+
+statement ok
+SET tessera_min_expansion_measured = 0;
+
+statement ok
+SET threads = 1;
+
+statement ok
+SELECT setseed(0.42);
+
+statement ok
+CREATE TABLE r AS SELECT (random() * 2000)::INTEGER AS k, floor(power(random(), 3) * 600)::INTEGER AS x,
+  (1 + floor(random() * 5))::DOUBLE AS v, floor(random() * 4)::INTEGER AS c, floor(random() * 3)::INTEGER AS k2
+  FROM range(60000);
+
+statement ok
+CREATE TABLE s AS SELECT (random() * 2000)::INTEGER AS k, floor(power(random(), 2) * 300)::INTEGER AS y,
+  (1 + floor(random() * 3))::DOUBLE AS w FROM range(30000);
+
+statement ok
+RESET threads;
+
+query II
+EXPLAIN SELECT a.x AS i, d.y AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY a.x, d.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cnt AS SELECT a.x AS i, d.y AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY a.x, d.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cnt AS SELECT a.x AS i, d.y AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY a.x, d.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cnt EXCEPT ALL SELECT * FROM off_cnt) UNION ALL (SELECT * FROM off_cnt EXCEPT ALL SELECT * FROM on_cnt));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_cnt;
+----
+true
+
+statement ok
+CREATE TABLE on_cntv AS SELECT a.x AS i, d.y AS j, COUNT(a.v) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY a.x, d.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cntv AS SELECT a.x AS i, d.y AS j, COUNT(a.v) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY a.x, d.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cntv EXCEPT ALL SELECT * FROM off_cntv) UNION ALL (SELECT * FROM off_cntv EXCEPT ALL SELECT * FROM on_cntv));
+----
+0
+
+statement ok
+CREATE TABLE on_sumv AS SELECT a.x AS i, d.y AS j, SUM(a.v) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY a.x, d.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_sumv AS SELECT a.x AS i, d.y AS j, SUM(a.v) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY a.x, d.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_sumv EXCEPT ALL SELECT * FROM off_sumv) UNION ALL (SELECT * FROM off_sumv EXCEPT ALL SELECT * FROM on_sumv));
+----
+0
+
+statement ok
+CREATE TABLE on_sumk AS SELECT a.x AS i, d.y AS j, SUM(a.k2) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY a.x, d.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_sumk AS SELECT a.x AS i, d.y AS j, SUM(a.k2) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY a.x, d.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_sumk EXCEPT ALL SELECT * FROM off_sumk) UNION ALL (SELECT * FROM off_sumk EXCEPT ALL SELECT * FROM on_sumk));
+----
+0
+
+statement ok
+CREATE TABLE on_sumw AS SELECT a.x AS i, d.y AS j, SUM(d.w) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY a.x, d.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_sumw AS SELECT a.x AS i, d.y AS j, SUM(d.w) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY a.x, d.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_sumw EXCEPT ALL SELECT * FROM off_sumw) UNION ALL (SELECT * FROM off_sumw EXCEPT ALL SELECT * FROM on_sumw));
+----
+0
+
+statement ok
+CREATE TABLE on_hav AS SELECT a.x AS i, d.y AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY a.x, d.y HAVING COUNT(*) >= 4;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_hav AS SELECT a.x AS i, d.y AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY a.x, d.y HAVING COUNT(*) >= 4;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_hav EXCEPT ALL SELECT * FROM off_hav) UNION ALL (SELECT * FROM off_hav EXCEPT ALL SELECT * FROM on_hav));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_hav;
+----
+true
+
+statement ok
+CREATE TABLE on_rev AS SELECT d.y AS i, a.x AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY d.y, a.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_rev AS SELECT d.y AS i, a.x AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k JOIN s d ON c.y = d.k WHERE a.c = 1 AND b.c = 2 GROUP BY d.y, a.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rev EXCEPT ALL SELECT * FROM off_rev) UNION ALL (SELECT * FROM off_rev EXCEPT ALL SELECT * FROM on_rev));
+----
+0
+
+query II
+EXPLAIN SELECT p.i AS i, SUM(p.c) AS s FROM (SELECT a.x AS i, b.x AS kk, COUNT(*) AS c FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x) p JOIN s c ON c.k = p.kk AND c.y = p.i GROUP BY p.i;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_tri AS SELECT p.i AS i, SUM(p.c) AS s FROM (SELECT a.x AS i, b.x AS kk, COUNT(*) AS c FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x) p JOIN s c ON c.k = p.kk AND c.y = p.i GROUP BY p.i;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_tri AS SELECT p.i AS i, SUM(p.c) AS s FROM (SELECT a.x AS i, b.x AS kk, COUNT(*) AS c FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x) p JOIN s c ON c.k = p.kk AND c.y = p.i GROUP BY p.i;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_tri EXCEPT ALL SELECT * FROM off_tri) UNION ALL (SELECT * FROM off_tri EXCEPT ALL SELECT * FROM on_tri));
+----
+0
+
+statement ok
+CREATE TABLE on_tricnt AS SELECT SUM(p.c) AS s FROM (SELECT a.x AS i, b.x AS kk, COUNT(*) AS c FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x) p JOIN s c ON c.k = p.kk AND c.y = p.i;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_tricnt AS SELECT SUM(p.c) AS s FROM (SELECT a.x AS i, b.x AS kk, COUNT(*) AS c FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x) p JOIN s c ON c.k = p.kk AND c.y = p.i;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_tricnt EXCEPT ALL SELECT * FROM off_tricnt) UNION ALL (SELECT * FROM off_tricnt EXCEPT ALL SELECT * FROM on_tricnt));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_tri;
+----
+true

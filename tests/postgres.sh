@@ -28,6 +28,10 @@ ALTER TABLE u ALTER COLUMN k SET NOT NULL, ALTER COLUMN x SET NOT NULL;
 CREATE TABLE rn (k int NOT NULL, x int NOT NULL, v float8, iv int);
 INSERT INTO rn SELECT k, x, CASE WHEN x % 7 = 3 OR random() < 0.2 THEN NULL ELSE v END,
                      CASE WHEN random() < 0.2 THEN NULL ELSE v::int END FROM r;
+CREATE TABLE rc (k int NOT NULL, x int NOT NULL, v float8 NOT NULL, c int NOT NULL);
+INSERT INTO rc SELECT k, x, v, (k * 7 + x * 3) % 4 FROM r;
+CREATE TABLE tx (x int PRIMARY KEY, name text COLLATE "C" NOT NULL);
+INSERT INTO tx SELECT x, 'n' || (x % 150) FROM generate_series(0, 599) x;
 ANALYZE;
 SQL
 
@@ -38,6 +42,7 @@ check() {
 LOAD 'tessera_pg';
 SET tessera.min_expansion = 0;
 SET tessera.min_expansion_cross = 0;
+SET tessera.force = on;
 $pre
 SET tessera.enabled = on;
 CREATE TEMP TABLE t_on AS $q;
@@ -48,7 +53,7 @@ SELECT 'res', (SELECT count(*) FROM t_on), (SELECT count(*) FROM t_off),
        + (SELECT count(*) FROM (SELECT * FROM t_off EXCEPT ALL SELECT * FROM t_on) d);
 SQL
 )
-  explain=$(printf "LOAD 'tessera_pg';\nSET tessera.min_expansion = 0;\nSET tessera.min_expansion_cross = 0;\n%s\nEXPLAIN (COSTS OFF) %s;\n" "$pre" "$q" | "${PSQL[@]}" 2>&1)
+  explain=$(printf "LOAD 'tessera_pg';\nSET tessera.min_expansion = 0;\nSET tessera.min_expansion_cross = 0;\nSET tessera.force = on;\n%s\nEXPLAIN (COSTS OFF) %s;\n" "$pre" "$q" | "${PSQL[@]}" 2>&1)
   plan=$(grep -c 'Custom Scan (Tessera)' <<< "$explain")
   [ -z "$want" ] || grep -qF "$want" <<< "$explain" || pruned=0
   IFS=, read -r _ non noff nd <<< "$(grep '^res,' <<< "$res")"
@@ -99,6 +104,24 @@ check null_sum "" "SELECT a.x i, b.x j, SUM(a.v * b.v) s $NSELF GROUP BY a.x, b.
 check null_cosine "" "SELECT a.x i, b.x j, SUM(a.v * b.v) / (sqrt(SUM(a.v * a.v)) * sqrt(SUM(b.v * b.v))) s $NSELF GROUP BY a.x, b.x"
 check null_count_avg "" "SELECT a.x i, b.x j, COUNT(a.v) c, AVG(a.iv * b.iv) s $NSELF GROUP BY a.x, b.x"
 check null_integers "" "SELECT a.x i, b.x j, SUM(a.iv * b.iv) s $NSELF AND a.x < b.x GROUP BY a.x, b.x"
+
+check lookup_names "" "SELECT ta.name i, tb.name j, COUNT(*) s FROM r a JOIN r b ON a.k = b.k JOIN tx ta ON a.x = ta.x
+  JOIN tx tb ON b.x = tb.x GROUP BY ta.name, tb.name"
+check left_join "" "SELECT a.x i, b.y j, COUNT(*) s, SUM(a.v * b.w) t FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 30
+  GROUP BY a.x, b.y"
+check min_max "" "SELECT a.x i, b.y j, MIN(a.v * b.w) s, MAX(a.c) m FROM rc a JOIN s b ON a.k = b.k GROUP BY a.x, b.y"
+check min_plus "" "SELECT a.x i, b.x j, COUNT(*) n, MIN(a.c + b.c) s FROM rc a JOIN rc b ON a.k = b.k GROUP BY a.x, b.x"
+check row_condition "" "SELECT a.x i, b.x j, COUNT(*) s FROM rc a JOIN rc b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x"
+check distinct_column "" "SELECT a.x i, b.x j, COUNT(DISTINCT a.c) s, SUM(DISTINCT b.c) t FROM rc a JOIN rc b ON a.k = b.k
+  GROUP BY a.x, b.x"
+check filter_clause "" "SELECT a.x i, b.y j, COUNT(*) FILTER (WHERE a.c = 1) s, SUM(a.v * b.w) FILTER (WHERE b.y < 100) t
+  FROM rc a JOIN s b ON a.k = b.k GROUP BY a.x, b.y"
+check statistics "" "SELECT i, j, round((s * 1000 + 0.000123457)::numeric) s,
+  CASE WHEN m = 'NaN' THEN -99999 ELSE round((m * 1000 + 0.000123457)::numeric) END m
+  FROM (SELECT a.x % 10 i, b.x % 10 j, var_samp(a.c) s, corr(a.c, b.c) m FROM rc a JOIN rc b ON a.k = b.k
+  GROUP BY a.x % 10, b.x % 10) q"
+check computed_weight "" "SELECT a.x i, b.y j, SUM((a.c + 1) * b.w) s FROM rc a JOIN s b ON a.k = b.k GROUP BY a.x, b.y"
+check no_group_by "" "SELECT COUNT(*) s, SUM(a.v * b.w) t FROM r a JOIN s b ON a.k = b.k"
 
 sim() {
   local name=$1 measure=$2 t=$3 formula=$4 res

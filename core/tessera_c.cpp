@@ -34,7 +34,20 @@ struct tessera_query_c {
   bool distinct_keys = false;
   size_t many = 0;
   std::vector<uint8_t> many_int;
+  std::vector<uint8_t> many_ops;
+  std::vector<uint8_t> many_combine;
+  std::vector<uint8_t> many_accum;
+  std::vector<uint8_t> many_distinct;
+  std::vector<tessera_dict_c *> many_dict;
+  std::vector<uint8_t> many_dict_of;
+  bool many_outer = false;
+  int64_t many_outer_group = 0;
+  uint64_t many_outer_null = 0;
+  std::vector<double> many_outer_v;
+  std::vector<int64_t> many_outer_iv;
   bool many_rows = false;
+  std::vector<int> many_row_ops;
+  bool many_row_errors = false;
   int many_pair_op = 0;
   int64_t group_topk = -1;
   int group_of = 0;
@@ -254,6 +267,95 @@ void tessera_c_set_many_int(tessera_query_c *h, size_t sum, int on) {
   h->many_int[sum] = on != 0;
 }
 
+void tessera_c_set_many_op(tessera_query_c *h, size_t sum, int op) {
+  if (h->ran || sum >= h->many || op < 0 || op > 2) return;
+  h->many_ops.resize(h->many, 0);
+  h->many_ops[sum] = (uint8_t)op;
+}
+
+void tessera_c_set_many_combine(tessera_query_c *h, size_t sum, int how) {
+  if (h->ran || sum >= h->many || how < 0 || how > 3) return;
+  h->many_combine.resize(h->many, 0);
+  h->many_combine[sum] = (uint8_t)how;
+}
+
+void tessera_c_set_many_accum(tessera_query_c *h, size_t sum, int on) {
+  if (h->ran || sum >= h->many) return;
+  h->many_accum.resize(h->many, 0);
+  h->many_accum[sum] = on != 0;
+}
+
+void tessera_c_set_many_distinct(tessera_query_c *h, size_t sum, int of) {
+  if (h->ran || sum >= h->many || of < 0 || of > 6 || of == 3 || of == 4) return;
+  h->many_distinct.resize(h->many, 0);
+  h->many_distinct[sum] = (uint8_t)of;
+}
+
+void tessera_c_set_many_dict(tessera_query_c *h, size_t sum, tessera_dict_c *d, int of) {
+  if (h->ran || sum >= h->many || !d || of < 1 || of > 2) return;
+  h->many_dict.resize(h->many, nullptr);
+  h->many_dict_of.resize(h->many, 0);
+  h->many_dict[sum] = d;
+  h->many_dict_of[sum] = (uint8_t)of;
+}
+
+const char *tessera_c_many_str(const tessera_query_c *h, size_t sum, int64_t code, size_t *len) {
+  return sum < h->many_dict.size() ? dict_str(h->many_dict[sum], code, len) : nullptr;
+}
+
+void tessera_c_set_many_outer(tessera_query_c *h, int64_t group, uint64_t nulls) {
+  if (h->ran || !h->cross || h->many == 0) return;
+  h->many_outer = true;
+  h->many_outer_group = group;
+  h->many_outer_null = nulls;
+}
+
+void tessera_c_set_many_row_errors(tessera_query_c *h, int on) {
+  if (h->ran || !h->cross || h->many == 0) return;
+  h->many_row_errors = on != 0;
+}
+
+void tessera_c_set_many_outer_values(tessera_query_c *h, const double *values, const int64_t *ivalues) {
+  if (h->ran || !h->cross || h->many == 0) return;
+  h->many_outer_v.assign(h->many, 1.0);
+  h->many_outer_iv.assign(h->many, 1);
+  for (size_t s = 0; s < h->many; s++) {
+    if (values) h->many_outer_v[s] = values[s];
+    if (ivalues) h->many_outer_iv[s] = ivalues[s];
+  }
+}
+
+void tessera_c_set_many_row_filter(tessera_query_c *h, int op) {
+  tessera_c_set_many_row_filters(h, &op, 1);
+}
+
+void tessera_c_set_many_row_filters(tessera_query_c *h, const int *ops, size_t n) {
+  if (h->ran || !h->cross || h->many == 0 || n < 1 || n > TESSERA_C_MAX_ROW_FILTERS) return;
+  for (size_t c = 0; c < n; c++) {
+    if (ops[c] < 1 || ops[c] > 5) return;
+  }
+  h->many_row_ops.assign(ops, ops + n);
+}
+
+size_t tessera_c_many_row_filters(const tessera_query_c *h) {
+  return h->many_row_ops.size();
+}
+
+int tessera_c_add_many_filter(tessera_query_c *h, int second_input, const int64_t *f, size_t n) {
+  if (h->ran || !h->cross || h->many == 0) return -1;
+  auto &parts = second_input ? h->parts_y : h->parts;
+  if (parts.empty()) return -1;
+  tessera::QueryPart *p = parts.back().get();
+  const size_t nf = h->many_row_ops.empty() ? 1 : h->many_row_ops.size();
+  if (p->f.size() + n * nf != p->k.size() * nf) return -1;
+  try {
+    p->f.insert(p->f.end(), f, f + n * nf);
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
 int tessera_c_add_many2(tessera_query_c *h, int second_input, const int64_t *k, const int64_t *x, const double *values,
                         const int64_t *ivalues, const uint64_t *nulls, size_t n) {
   if (h->ran || !h->cross || h->many == 0) return -1;
@@ -306,6 +408,23 @@ int tessera_c_add_many2(tessera_query_c *h, int second_input, const int64_t *k, 
       if (d.size() > n0) d.resize(n0);
     }
     if (p->sum_null.size() > n0) p->sum_null.resize(n0);
+    return -1;
+  }
+}
+
+int tessera_c_add_many_null_key(tessera_query_c *h, const int64_t *x, const double *values, const int64_t *ivalues,
+                                const uint64_t *nulls, size_t n) {
+  if (h->ran || !h->cross || h->many == 0 || h->parts.empty()) return -1;
+  tessera::QueryPart *p = h->parts.back().get();
+  const size_t n0 = p->k.size();
+  try {
+    const std::vector<int64_t> k(n, 0);
+    p->k_null.reserve(n0 + n);
+    if (tessera_c_add_many2(h, 0, k.data(), x, values, ivalues, nulls, n) != 0) return -1;
+    p->k_null.resize(n0, 0);
+    p->k_null.resize(n0 + n, 1);
+    return 0;
+  } catch (...) {
     return -1;
   }
 }
@@ -368,6 +487,14 @@ size_t tessera_c_next_many(tessera_query_c *h, int64_t *x0, int64_t *x1, int64_t
 int tessera_c_many_overflow(const tessera_query_c *h, size_t sum, int product_bits, int sum_bits) {
   if (sum >= h->res.sums.size()) return 0;
   return tessera::overflow_flags(h->res.sums[sum], product_bits, sum_bits);
+}
+
+int tessera_c_stat(int op, int64_t n, const int64_t *s, double *value) {
+  __int128 w[5];
+  for (int k = 0; k < (op >= 5 ? 5 : 2); k++) {
+    w[k] = (__int128)(((unsigned __int128)(uint64_t)s[2 * k + 1] << 64) | (uint64_t)s[2 * k]);
+  }
+  return tessera::stat_value(op, n, w, value);
 }
 
 void tessera_c_set_group_top(tessera_query_c *h, int64_t k, int of) {
@@ -508,11 +635,70 @@ int tessera_c_run(tessera_query_c *h, int mode, int col0_smaller, uint64_t min_v
       s.topk = -1;
       s.group_topk = -1;
       s.many_pair_op = h->many_pair_op;
+      if (!h->many_combine.empty()) {
+        h->many_combine.resize(h->many, 0);
+        s.many_combine = h->many_combine;
+      }
+      if (!h->many_ops.empty()) {
+        h->many_ops.resize(h->many, 0);
+        s.many_ops = h->many_ops;
+      }
+      if (!h->many_accum.empty()) {
+        h->many_accum.resize(h->many, 0);
+        s.many_accum = h->many_accum;
+      }
+      if (!h->many_distinct.empty()) {
+        h->many_distinct.resize(h->many, 0);
+        s.many_distinct = h->many_distinct;
+      }
+      s.many_outer = h->many_outer;
+      s.many_outer_group = h->many_outer_group;
+      s.many_outer_null = h->many_outer_null;
+      s.many_outer_v = h->many_outer_v;
+      s.many_outer_iv = h->many_outer_iv;
+      s.many_row_errors = h->many_row_errors;
+      s.many_row_ops = h->many_row_ops;
+      for (auto &p : h->parts) {
+        if (!p->k_null.empty()) p->k_null.resize(p->k.size(), 0);
+      }
       for (auto *ps : {&h->parts, &h->parts_y}) {
         for (auto &p : *ps) {
           p->sum_v.resize(h->many);
           p->sum_iv.resize(h->many);
         }
+      }
+      auto has_code = [](const tessera::QueryPart &p, size_t m, size_t e) {
+        return m >= 64 || p.sum_null.empty() || !(p.sum_null[e] >> m & 1);
+      };
+      auto of_input = [&](size_t m) -> std::vector<std::unique_ptr<tessera::QueryPart>> & {
+        return h->many_dict_of[m] == 1 ? h->parts : h->parts_y;
+      };
+      for (size_t m = 0; m < h->many_dict.size(); m++) {
+        tessera_dict_c *d = h->many_dict[m];
+        if (!d) continue;
+        const bool is_int = m < h->many_int.size() && h->many_int[m];
+        const bool minmax = m < h->many_ops.size() && h->many_ops[m] != 0;
+        const bool other = (m < h->many_combine.size() && h->many_combine[m] != 0) ||
+                           (m < h->many_distinct.size() && h->many_distinct[m] != 0);
+        if (!is_int || !minmax || other || d == h->xdict || d == h->ydict)
+          throw std::runtime_error("tessera: a sum's dictionary needs an integer minimum or maximum of one input's codes");
+        const size_t n = d->d.size();
+        for (auto &p : of_input(m))
+          for (size_t e = 0; e < p->sum_iv[m].size(); e++)
+            if (has_code(*p, m, e) && (p->sum_iv[m][e] < 0 || (size_t)p->sum_iv[m][e] >= n))
+              throw std::runtime_error("tessera: a sum's value is not a code of its dictionary");
+      }
+      std::vector<std::pair<tessera_dict_c *, std::vector<int64_t>>> orders;
+      for (size_t m = 0; m < h->many_dict.size(); m++) {
+        tessera_dict_c *d = h->many_dict[m];
+        if (!d) continue;
+        size_t o = 0;
+        while (o < orders.size() && orders[o].first != d) o++;
+        if (o == orders.size()) orders.emplace_back(d, d->d.finish());
+        const std::vector<int64_t> &perm = orders[o].second;
+        for (auto &p : of_input(m))
+          for (size_t e = 0; e < p->sum_iv[m].size(); e++)
+            if (has_code(*p, m, e)) p->sum_iv[m][e] = perm[(size_t)p->sum_iv[m][e]];
       }
       tessera::run_query_many(h->parts, h->parts_y, h->many, s, h->res);
     } else if (h->two) {

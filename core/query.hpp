@@ -23,6 +23,8 @@ struct QueryPart {
   std::vector<std::vector<double>> sum_v;
   std::vector<std::vector<int64_t>> sum_iv;
   std::vector<uint64_t> sum_null;
+  std::vector<uint8_t> k_null;
+  std::vector<int64_t> f;
 };
 
 enum class GroupOf : uint8_t { EACH, LOWER, HIGHER, FIRST, SECOND };
@@ -37,6 +39,17 @@ struct QuerySpec {
   int64_t group_topk = -1;
   GroupOf group_of = GroupOf::EACH;
   int many_pair_op = 0;
+  std::vector<int> many_row_ops;
+  bool many_outer = false;
+  int64_t many_outer_group = 0;
+  uint64_t many_outer_null = 0;
+  std::vector<double> many_outer_v;
+  std::vector<int64_t> many_outer_iv;
+  bool many_row_errors = false;
+  std::vector<uint8_t> many_ops;
+  std::vector<uint8_t> many_combine;
+  std::vector<uint8_t> many_accum;
+  std::vector<uint8_t> many_distinct;
   int threads = 1;
   int64_t frontier = -1;
   bool reorder = true;
@@ -63,6 +76,7 @@ struct QuerySpec {
 };
 
 constexpr uint64_t ROW_VALUE_OVERFLOW = 0x7ff8000000000001ull, ROW_VALUE_UNDERFLOW = 0x7ff8000000000002ull;
+constexpr uint64_t ROW_ERROR_MARK = 1ull << 63;
 
 struct Cancelled : std::runtime_error {
   Cancelled() : std::runtime_error("tessera: query cancelled") {}
@@ -108,6 +122,7 @@ inline __int128 cell_value128(const Cells& c, size_t q, bool wide) {
 inline size_t cell_count(const Cells& c, bool wide) { return wide ? c.n / 2 : c.n; }
 int overflow_flags(const QueryResult& r, int product_bits, int sum_bits);
 int overflow_flags(const QueryResult::SumResult& r, int product_bits, int sum_bits);
+int stat_value(int op, int64_t n, const __int128* s, double* value);
 
 class StrDict {
  public:

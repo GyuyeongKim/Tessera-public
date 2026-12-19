@@ -422,7 +422,7 @@ static int load_rows(TCur *c, sqlite3 *db, const char *fn, const char *tbl, cons
              "CAST it to one of them in a view", fn, vc);
     return fail(c, msg);
   }
-  if (rc != SQLITE_DONE && rc != SQLITE_ROW) return fail_rc(c, sqlite3_errmsg(db), rc);
+  if (rc != SQLITE_DONE) return fail_rc(c, sqlite3_errmsg(db), rc);
   return 0;
 }
 

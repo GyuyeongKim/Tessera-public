@@ -53,6 +53,7 @@ CACHE TABLE t AS SELECT k, k2, c, x, CAST((x - 300) * 1000003 AS BIGINT) AS a,
 CACHE TABLE u AS SELECT coalesce(CAST(rand(21) * 500 AS BIGINT), 0L) AS kl, coalesce(CAST(floor(rand(25) * 3) AS INT), 0) - 5 AS kn,
   coalesce(CAST(pow(rand(22), 2) * 300 AS INT), 0) - 150 AS y, coalesce(CAST(1 + floor(rand(23) * 3) AS BIGINT), 1L) AS iv
   FROM range(10000);
+CACHE TABLE tx AS SELECT CAST(id AS INT) AS x, concat('n', CAST(id % 150 AS STRING)) AS name FROM range(600);
 SQL
 while IFS='|' read -r name digest sql; do
   printf "SELECT 'F|%s';\nSET spark.tessera.enabled = true;\nEXPLAIN %s;\nSELECT 'on', %s FROM (%s) q;\nSET spark.tessera.enabled = false;\nSELECT 'off', %s FROM (%s) q;\n" \
@@ -90,6 +91,16 @@ null_sum|count(*), count(s), sum(round(s * 1000000)), sum(i), sum(j)|SELECT a.x 
 null_cosine|count(*), count(s), sum(round(s * 1000000)), sum(i), sum(j)|SELECT a.x AS i, b.x AS j, SUM(a.dn * b.dn) / (sqrt(SUM(a.dn * a.dn)) * sqrt(SUM(b.dn * b.dn))) AS s FROM t a, t b WHERE a.k = b.k GROUP BY a.x, b.x
 null_avg_count|count(*), count(s), sum(round(s * 1000000)), sum(c)|SELECT a.x AS i, b.x AS j, AVG(a.dn * b.dn) AS s, COUNT(a.dn) AS c FROM t a, t b WHERE a.k = b.k GROUP BY a.x, b.x
 null_integers|count(*), count(s), sum(s), sum(i)|SELECT a.x AS i, b.x AS j, SUM(a.ivn * b.ivn) AS s FROM t a, t b WHERE a.k = b.k AND a.x < b.x GROUP BY a.x, b.x
+lookup_names|count(*), sum(s), sum(s * pmod(hash(i, j), 1009))|SELECT ta.name AS i, tb.name AS j, COUNT(*) AS s FROM t a JOIN t b ON a.k = b.k JOIN tx ta ON a.x = ta.x JOIN tx tb ON b.x = tb.x GROUP BY ta.name, tb.name
+left_join|count(*), count(j), sum(s), sum(s * coalesce(j, -1000)), count(t), sum(t)|SELECT a.x AS i, b.y AS j, COUNT(*) AS s, SUM(a.iv * b.iv) AS t FROM t a LEFT JOIN u b ON a.kl = b.kl AND b.y < 0 GROUP BY a.x, b.y
+min_max|count(*), sum(n), sum(s), sum(m), sum(pmod(hash(i, j, n, s, m), 1009))|SELECT a.x AS i, b.y AS j, COUNT(*) AS n, MIN(a.dv) AS s, MAX(b.iv) AS m FROM t a JOIN u b ON a.kl = b.kl GROUP BY a.x, b.y
+min_plus|count(*), sum(n), sum(s), sum(pmod(hash(i, j, n, s), 1009))|SELECT a.x AS i, b.x AS j, COUNT(*) AS n, MIN(a.c + b.c) AS s FROM t a JOIN t b ON a.k = b.k GROUP BY a.x, b.x
+row_condition|count(*), sum(s), sum(s * i), sum(s * j)|SELECT a.x AS i, b.x AS j, COUNT(*) AS s FROM t a JOIN t b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x
+distinct_column|count(*), sum(s), sum(d), sum(pmod(hash(i, j, s, d), 1009))|SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.c) AS s, SUM(DISTINCT b.c) AS d FROM t a JOIN t b ON a.k = b.k GROUP BY a.x, b.x
+filter_clause|count(*), sum(s), sum(d), sum(pmod(hash(i, j, s, d), 1009))|SELECT a.x AS i, b.y AS j, COUNT(*) FILTER (WHERE a.c = 1) AS s, SUM(a.iv * b.iv) FILTER (WHERE b.y < 100) AS d FROM t a JOIN u b ON a.kl = b.kl GROUP BY a.x, b.y
+statistics|count(*), count(s), sum(round(s * 1000 + 0.000123457)), count(m), sum(CASE WHEN isnan(m) THEN 1 ELSE 0 END), sum(CASE WHEN isnan(m) THEN 0 ELSE round(m * 1000 + 0.000123457) END)|SELECT a.x % 10 AS i, b.x % 10 AS j, var_samp(a.c) AS s, corr(a.c, b.c) AS m FROM t a JOIN t b ON a.k = b.k GROUP BY a.x % 10, b.x % 10
+computed_weight|count(*), sum(s), sum(s * i)|SELECT a.x AS i, b.y AS j, SUM((a.c + 1) * b.iv) AS s FROM t a JOIN u b ON a.kl = b.kl GROUP BY a.x, b.y
+no_group_by|count(*), sum(s), sum(t)|SELECT COUNT(*) AS s, SUM(a.iv * b.iv) AS t FROM t a JOIN u b ON a.kl = b.kl
 FORMS
 } > "$W/forms.sql"
 "$SPARK_HOME/bin/spark-sql" --master 'local[*]' --driver-memory "${SPARK_DRIVER_MEMORY:-8g}" --jars "$D/tessera-spark.jar" \

@@ -1,0 +1,98 @@
+require tessera
+
+statement ok
+SET tessera_min_expansion = 0;
+
+statement ok
+SET tessera_min_expansion_cross = 0;
+
+statement ok
+CREATE TABLE ss AS SELECT i % 97 AS k, 'v' || ((i * 31) % 211) AS x, (i % 7) + 1 AS v FROM range(5000) r(i);
+
+statement ok
+CREATE TABLE sl AS SELECT i % 97 AS k, 'a longer item name ' || ((i * 31) % 211) AS x, (i % 7) + 1 AS v FROM range(5000) r(i);
+
+statement ok
+CREATE TABLE sm AS SELECT i % 97 AS k, 'item number ' || ((i * 31) % 211) AS x, (i % 7) + 1 AS v FROM range(5000) r(i);
+
+statement ok
+CREATE TABLE su AS SELECT i // 2 AS k, 'unique ' || i AS x, 1 AS v FROM range(4000) r(i);
+
+statement ok
+CREATE TABLE cy AS SELECT i % 97 AS k, 'y' || (i % 37) AS y, (i % 3) + 1 AS w FROM range(3000) r(i);
+
+statement ok
+CREATE TABLE ci AS SELECT i % 97 AS k, i % 41 AS y, (i % 3) + 1 AS w FROM range(3000) r(i);
+
+query II
+EXPLAIN SELECT a.x, b.x, SUM(a.v * b.v) FROM ss a, ss b WHERE a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x, b.x, COUNT(*) FROM sl a, sl b WHERE a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x, b.y, SUM(a.v * b.w) FROM ss a, cy b WHERE a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE MACRO strq() AS TABLE
+  SELECT 'short' AS q, a.x AS i, b.x AS j, SUM(a.v * b.v)::HUGEINT AS s FROM ss a, ss b WHERE a.k = b.k GROUP BY a.x, b.x
+  UNION ALL SELECT 'short_lt', a.x, b.x, COUNT(*) FROM ss a, ss b WHERE a.k = b.k AND a.x < b.x GROUP BY a.x, b.x
+  UNION ALL SELECT 'long', a.x, b.x, SUM(a.v * b.v) FROM sl a, sl b WHERE a.k = b.k GROUP BY a.x, b.x
+  UNION ALL SELECT 'mid', a.x, b.x, COUNT(*) FROM sm a, sm b WHERE a.k = b.k AND a.x <= b.x GROUP BY a.x, b.x
+  UNION ALL SELECT 'few', a.x, b.x, COUNT(*) FROM su a, su b WHERE a.k = b.k AND a.x < b.x GROUP BY a.x, b.x
+  UNION ALL SELECT 'cross', a.x, b.y, SUM(a.v * b.w) FROM ss a, cy b WHERE a.k = b.k GROUP BY a.x, b.y
+  UNION ALL SELECT 'cross_long', a.x, b.y, COUNT(*) FROM sl a, cy b WHERE a.k = b.k GROUP BY a.x, b.y
+  UNION ALL SELECT 'cross_int', a.x, b.y::VARCHAR, SUM(a.v * b.w) FROM ss a, ci b WHERE a.k = b.k GROUP BY a.x, b.y
+  UNION ALL SELECT 'having', a.x, b.x, SUM(a.v * b.v) FROM ss a, ss b WHERE a.k = b.k AND a.x < b.x GROUP BY a.x, b.x HAVING SUM(a.v * b.v) >= 400;
+
+statement ok
+CREATE TABLE r_cm AS SELECT * FROM strq();
+
+statement ok
+SET disabled_optimizers = 'compressed_materialization';
+
+statement ok
+CREATE TABLE r_plain AS SELECT * FROM strq();
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE r_engine AS SELECT * FROM strq();
+
+statement ok
+SET tessera_enabled = true;
+
+statement ok
+RESET disabled_optimizers;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM r_cm EXCEPT ALL SELECT * FROM r_engine) UNION ALL (SELECT * FROM r_engine EXCEPT ALL SELECT * FROM r_cm));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM r_plain EXCEPT ALL SELECT * FROM r_engine) UNION ALL (SELECT * FROM r_engine EXCEPT ALL SELECT * FROM r_plain));
+----
+0
+
+query I
+SELECT count(DISTINCT q) FROM r_cm;
+----
+9
+
+query I
+SELECT count(*) > 0 FROM r_engine WHERE q = 'few';
+----
+true
+
+query I
+SELECT count(*) FROM r_engine WHERE q = 'having';
+----
+268

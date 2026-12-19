@@ -25,6 +25,10 @@ CREATE TABLE rn AS
   FROM r;
 SQL
 "$DUCK" "$DB" -c "COPY (SELECT k, x FROM r ORDER BY x) TO '$W/r.parquet' (FORMAT parquet);" > /dev/null || { echo "FAIL setup"; exit 1; }
+"$DUCK" "$DB" <<'SQL' > /dev/null || { echo "FAIL setup"; exit 1; }
+CREATE TABLE rc AS SELECT k, x, v, ((k * 7 + x * 3) % 4)::INTEGER AS c FROM r;
+CREATE TABLE tx AS SELECT x::INTEGER AS x, 'n' || (x % 150)::VARCHAR AS name FROM range(600) t(x);
+SQL
 
 fails=0
 CK="count(*), sum(s)::HUGEINT, sum(s::HUGEINT * hash(i, j))"
@@ -98,6 +102,33 @@ check null_cosine "" "SELECT a.x AS i, b.x AS j, SUM(a.v * b.v) / (sqrt(SUM(a.v 
 check null_avg_count "" "SELECT a.x AS i, b.x AS j, AVG(a.v * b.v) AS s, COUNT(a.v) AS c $NSELF GROUP BY a.x, b.x" \
   "count(*), count(s), sum(hash(i, j, s, c))"
 check null_integers "" "SELECT a.x AS i, b.x AS j, SUM(a.iv * b.iv) AS s $NSELF AND a.x < b.x GROUP BY a.x, b.x" "count(s), $CK"
+
+LIM="SET tessera_min_expansion = 0; SET tessera_min_expansion_cross = 0; SET tessera_min_expansion_measured = 0;"
+check lookup_names "$LIM" "SELECT ta.name AS i, tb.name AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k
+  JOIN tx ta ON a.x = ta.x JOIN tx tb ON b.x = tb.x GROUP BY ta.name, tb.name"
+check chain_three "$LIM" "SELECT a.x AS i, c.y AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k JOIN s c ON b.x = c.k
+  GROUP BY a.x, c.y"
+check left_join "$LIM" "SELECT a.x AS i, b.y AS j, COUNT(*) AS s, SUM(a.v * b.w) AS t FROM r a LEFT JOIN s b
+  ON a.k = b.k AND b.y < 30 GROUP BY a.x, b.y" "count(*), count(j), sum(s)::HUGEINT, sum(s::HUGEINT * hash(i, j)), count(t), sum(t)::HUGEINT"
+check min_max "$LIM" "SELECT a.x AS i, b.y AS j, MIN(a.v * b.w) AS s, MAX(a.c) AS m FROM rc a JOIN s b ON a.k = b.k
+  GROUP BY a.x, b.y" "count(*), sum(s)::HUGEINT, sum(hash(i, j, s, m))"
+check min_plus "$LIM" "SELECT a.x AS i, b.x AS j, COUNT(*) AS n, MIN(a.c + b.c) AS s FROM rc a JOIN rc b ON a.k = b.k
+  GROUP BY a.x, b.x" "count(*), sum(s)::HUGEINT, sum(hash(i, j, n, s))"
+check row_condition "$LIM" "SELECT a.x AS i, b.x AS j, COUNT(*) AS s FROM rc a JOIN rc b ON a.k = b.k AND a.c < b.c
+  GROUP BY a.x, b.x"
+check distinct_column "$LIM" "SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.c) AS s, SUM(DISTINCT b.c) AS t FROM rc a
+  JOIN rc b ON a.k = b.k GROUP BY a.x, b.x" "count(*), sum(s)::HUGEINT, sum(hash(i, j, s, t))"
+check filter_clause "$LIM" "SELECT a.x AS i, b.y AS j, COUNT(*) FILTER (WHERE a.c = 1) AS s,
+  SUM(a.v * b.w) FILTER (WHERE b.y < 100) AS t FROM rc a JOIN s b ON a.k = b.k GROUP BY a.x, b.y" \
+  "count(*), sum(s)::HUGEINT, sum(hash(i, j, s, t))"
+check statistics "$LIM" "SELECT a.x % 10 AS i, b.x % 10 AS j, var_samp(a.c) AS s, corr(a.c, b.c) AS m FROM rc a
+  JOIN rc b ON a.k = b.k GROUP BY a.x % 10, b.x % 10" \
+  "count(*), count(s), sum(round(s * 1000 + 0.000123457))::HUGEINT, count(m), sum(CASE WHEN isnan(m) THEN 1 ELSE 0 END),
+  sum(CASE WHEN isnan(m) THEN 0 ELSE round(m * 1000 + 0.000123457) END)::HUGEINT"
+check computed_weight "$LIM" "SELECT a.x AS i, b.y AS j, SUM((a.c + 1) * b.w) AS s FROM rc a JOIN s b ON a.k = b.k
+  GROUP BY a.x, b.y"
+check no_group_by "$LIM" "SELECT COUNT(*) AS s, SUM(a.v * b.w) AS t FROM r a JOIN s b ON a.k = b.k" \
+  "count(*), sum(s)::HUGEINT, sum(t)::HUGEINT"
 
 sim() {
   local name=$1 measure=$2 t=$3 formula=$4

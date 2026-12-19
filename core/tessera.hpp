@@ -9,7 +9,7 @@
 
 namespace tessera {
 
-constexpr const char* kVersion = "1.4.4";
+constexpr const char* kVersion = "1.5.0";
 
 struct Csr {
   int32_t n_rows = 0, n_cols = 0;
@@ -83,12 +83,6 @@ struct Options {
   int threads = 16;
   int H = 0;
   bool reorder = true;
-  int co_order = 0;
-  int co_mode = 1;
-  int pair_frontier = 0;
-  double pair_tdp_ns = 1.3, pair_prod_ns = 0.25;
-  bool dense = true;
-  bool sparse = true;
   bool checksum = true;
   int group = 256;
   int unit = 4;
@@ -96,8 +90,6 @@ struct Options {
   DenseMode dense_mode = DenseMode::GRID;
   int copy_block = 0;
   bool hl = true;
-  int hl_frontier = 0;
-  bool hl_order = false;
   std::vector<Cells>* out = nullptr;
   uint64_t min_value = 0;
   size_t out_budget = 0;
@@ -133,7 +125,6 @@ struct Stats {
   double t_order = 0, t_panels = 0, t_dense = 0, t_sparse = 0, t_total = 0;
   uint64_t grid_rows = 0, chunks = 0, blocks = 0, panels = 0, block_pairs = 0, tdpbuud = 0;
   uint64_t sparse_products = 0;
-  uint64_t pair_prefix = 0;
   uint64_t ranges = 0, c_reloads = 0;
   double t_colidx = 0, t_hl_build = 0, t_hl = 0;
   uint64_t hl_tdpbuud = 0, hl_panels = 0, hl_rows = 0;

@@ -1122,7 +1122,7 @@ static void KeepGroupTop(QueryResult &qr, const QuerySpec &spec, int T, bool cro
 	}
 }
 
-static void KeepGroupTopWide(QueryResult &qr, const QuerySpec &spec, int T, bool cross) {
+static void KeepGroupTopWide(QueryResult &qr, const QuerySpec &spec, bool cross) {
 	const size_t items = qr.orig.size(), k = (size_t)spec.group_topk;
 	size_t cells = 0;
 	for (auto &c : qr.out) {
@@ -1131,7 +1131,6 @@ static void KeepGroupTopWide(QueryResult &qr, const QuerySpec &spec, int T, bool
 	if (items == 0 || cells <= k || k > (size_t(1) << 40) / items) {
 		return;
 	}
-	(void)T;
 	std::vector<std::vector<__int128>> heap;
 	try {
 		heap.resize(items);
@@ -1282,6 +1281,13 @@ static int PairFloatErrors(double a, double b) {
 	}
 	const double p = a * b;
 	return (std::isinf(p) && !std::isinf(a) && !std::isinf(b) ? 1 : 0) | (p == 0 && a != 0 && b != 0 ? 2 : 0);
+}
+
+static int CombineFloatErrors(double a, double b, double v) {
+	if (const int f = RowFloatErrors(a, b)) {
+		return f;
+	}
+	return std::isinf(v) && !std::isinf(a) && !std::isinf(b) ? 1 : 0;
 }
 
 static int SumFloatError(double before, double term) {
@@ -2029,13 +2035,15 @@ static void RunQuery(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector
 			cell_any = true;
 		}
 	};
+	const char *prune_env = getenv("TESSERA_PRUNE");
+	const bool bounded = (spec.min_value > 0 || spec.topk > 0) && !simm && !(prune_env && strcmp(prune_env, "0") == 0);
 	std::vector<double> smax;
-	if ((spec.min_value > 0 || spec.topk > 0) && exact && !simm) {
+	if (bounded && exact) {
 		smax.assign((size_t)X.n_cols + 1, 0.0);
 		for (int64_t i = (int64_t)X.n_cols - 1; i >= 0; i--) {
 			smax[i] = std::max(smax[i + 1], xvmax * xcol[i] * (1 + std::numeric_limits<double>::epsilon()));
 		}
-	} else if ((spec.min_value > 0 || spec.topk > 0) && !qr.general && !simm) {
+	} else if (bounded && !qr.general) {
 		std::vector<std::vector<double>> cs(T, std::vector<double>(X.n_cols, 0.0));
 		double vmax = 1;
 		if (!X.val.empty()) {
@@ -2292,7 +2300,7 @@ static void RunQuery(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector
 				return std::isnan(x) ? HUGE_VAL : x;
 			});
 		} else if (qr.wide) {
-			KeepGroupTopWide(qr, spec, T, cross);
+			KeepGroupTopWide(qr, spec, cross);
 		} else {
 			KeepGroupTop<int64_t>(qr, spec, T, cross, [](const Cells &o, size_t q) { return (int64_t)o.data[q].s; });
 		}
@@ -2666,10 +2674,65 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 			}
 		}
 	}
+	const size_t nrf = spec.many_row_ops.size();
+	const bool row_op = nrf != 0;
+	if (nrf > 4) {
+		throw std::runtime_error("tessera: more than 4 filters on the pairs of rows");
+	}
+	for (int op : spec.many_row_ops) {
+		if (op < 1 || op > 5) {
+			throw std::runtime_error("tessera: an unknown filter on the pairs of rows");
+		}
+	}
+	for (int side = 0; side < 2 && row_op; side++) {
+		for (auto &p : side ? parts_y : parts) {
+			if (p->f.size() != p->k.size() * nrf) {
+				throw std::runtime_error("tessera: a part has filter values for some of its rows");
+			}
+		}
+	}
+	auto row_pass = [&](const std::vector<int64_t> &xf, const std::vector<int64_t> &yf, int64_t r, int64_t q) {
+		for (size_t c = 0; c < nrf; c++) {
+			const int64_t fa = xf[(size_t)r * nrf + c], fb = yf[(size_t)q * nrf + c];
+			const int op = spec.many_row_ops[c];
+			const bool pass = op == 1 ? fa < fb : op == 2 ? fa <= fb : op == 3 ? fa > fb : op == 4 ? fa >= fb : fa != fb;
+			if (!pass) {
+				return false;
+			}
+		}
+		return true;
+	};
+	const bool outer = spec.many_outer;
+	if (outer && (spec.many_pair_op != 0 || spec.pair_pass)) {
+		throw std::runtime_error("tessera: an outer join with a filter on the pairs");
+	}
+	if (outer && spec.many_outer_null != 0) {
+		masked = true;
+	}
+	if ((!spec.many_outer_v.empty() || !spec.many_outer_iv.empty()) &&
+	    (!outer || spec.many_outer_v.size() != n_sums || spec.many_outer_iv.size() != n_sums)) {
+		throw std::runtime_error("tessera: the outer row's values without an outer join, or not one per sum");
+	}
+	bool null_keys = false;
+	for (int side = 0; side < 2; side++) {
+		for (auto &p : side ? parts_y : parts) {
+			if (p->k_null.empty()) {
+				continue;
+			}
+			if (!outer || side == 1 || p->k_null.size() != p->k.size()) {
+				throw std::runtime_error("tessera: NULL keys other than of every row of an outer join's first input");
+			}
+			null_keys = true;
+		}
+	}
 	if (masked && n_sums > 64) {
 		throw std::runtime_error("tessera: NULL marks for more than 64 sums");
 	}
+	if (spec.many_row_errors && n_sums > 63) {
+		throw std::runtime_error("tessera: row error marks with more than 63 sums");
+	}
 	const uint64_t all_sums = n_sums >= 64 ? ~0ull : (1ull << n_sums) - 1;
+	const uint64_t kept_bits = all_sums | (spec.many_row_errors ? ROW_ERROR_MARK : 0);
 	std::vector<size_t> slot(n_sums);
 	size_t nd = 0, ni = 0, stride = 1;
 	qr.sums.assign(n_sums, QueryResult::SumResult());
@@ -2694,7 +2757,74 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 		(is_int[s] ? isum : dsum)[slot[s]] = s;
 		(is_int[s] ? ibit : dbit)[slot[s]] = s < 64 ? 1ull << s : 0;
 	}
-	if (rows[0] == 0 || rows[1] == 0) {
+	if (!spec.many_ops.empty() && spec.many_ops.size() != n_sums) {
+		throw std::runtime_error("tessera: an operation for some of the sums");
+	}
+	std::vector<uint8_t> dop(nd, 0), iop(ni, 0);
+	bool minmax = false;
+	for (size_t s = 0; s < n_sums && !spec.many_ops.empty(); s++) {
+		if (spec.many_ops[s] > 2) {
+			throw std::runtime_error("tessera: unknown operation of a sum");
+		}
+		(is_int[s] ? iop : dop)[slot[s]] = spec.many_ops[s];
+		minmax = minmax || spec.many_ops[s] != 0;
+	}
+	if (!spec.many_combine.empty() && spec.many_combine.size() != n_sums) {
+		throw std::runtime_error("tessera: a pair's value for some of the sums");
+	}
+	std::vector<uint8_t> dco(nd, 0), ico(ni, 0);
+	bool combined = false;
+	for (size_t s = 0; s < n_sums && !spec.many_combine.empty(); s++) {
+		if (spec.many_combine[s] > 3) {
+			throw std::runtime_error("tessera: unknown value of a pair");
+		}
+		(is_int[s] ? ico : dco)[slot[s]] = spec.many_combine[s];
+		combined = combined || spec.many_combine[s] != 0;
+	}
+	if (!spec.many_accum.empty() && spec.many_accum.size() != n_sums) {
+		throw std::runtime_error("tessera: an accumulation for some of the sums");
+	}
+	std::vector<int> dacc(nd, -1);
+	size_t nacc = 0;
+	for (size_t s = 0; s < n_sums && !spec.many_accum.empty(); s++) {
+		if (spec.many_accum[s]) {
+			if (is_int[s] || dop[slot[s]]) {
+				throw std::runtime_error("tessera: an accumulation of an integer sum, a minimum or a maximum");
+			}
+			dacc[slot[s]] = (int)nacc++;
+		}
+	}
+	const bool general = minmax || combined;
+	if (!spec.many_distinct.empty() && spec.many_distinct.size() != n_sums) {
+		throw std::runtime_error("tessera: a distinct count for some of the sums");
+	}
+	std::vector<size_t> dist_x, dist_y;
+	std::vector<bool> dist_xsum, dist_ysum;
+	uint64_t dist_bits = 0;
+	for (size_t s = 0; s < n_sums && !spec.many_distinct.empty(); s++) {
+		const uint8_t how = spec.many_distinct[s], of = how & 3;
+		if (how == 0) {
+			continue;
+		}
+		if (of == 0 || of > 2 || how > 6 || n_sums > 64 || (!spec.many_ops.empty() && spec.many_ops[s]) ||
+		    (!spec.many_combine.empty() && spec.many_combine[s])) {
+			throw std::runtime_error("tessera: a distinct count or sum is of one input's values, among at most 64 sums");
+		}
+		if (rows[0] + rows[1] > 0 && !is_int[s]) {
+			throw std::runtime_error("tessera: a distinct count or sum of values that are no integers");
+		}
+		if (of == 2 && outer && !(spec.many_outer_null >> s & 1)) {
+			throw std::runtime_error("tessera: a distinct count or sum of the second input without the outer row's NULL mark");
+		}
+		(of == 1 ? dist_x : dist_y).push_back(slot[s]);
+		(of == 1 ? dist_xsum : dist_ysum).push_back((how & 4) != 0);
+		dist_bits |= 1ull << s;
+	}
+	const bool distinct = dist_bits != 0;
+	auto dvalue = [](uint8_t how, double a, double b) { return how == 0 ? a * b : how == 1 ? a + b : how == 2 ? a - b : b - a; };
+	auto nan_less = [](double a, double b) { return std::isnan(b) ? !std::isnan(a) : a < b; };
+	const __int128 int_max = (__int128)(~(unsigned __int128)0 >> 1), int_min = -int_max - 1;
+	if (rows[0] == 0 || (rows[1] == 0 && !outer)) {
 		parts.clear();
 		parts_y.clear();
 		return;
@@ -2706,9 +2836,24 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 	int64_t mink = INT64_MAX, maxk = INT64_MIN;
 	for (int side = 0; side < 2; side++) {
 		for (auto &p : side ? parts_y : parts) {
-			for (auto k : p->k) {
-				mink = std::min(mink, k);
-				maxk = std::max(maxk, k);
+			for (size_t e = 0; e < p->k.size(); e++) {
+				if (!p->k_null.empty() && p->k_null[e]) {
+					continue;
+				}
+				mink = std::min(mink, p->k[e]);
+				maxk = std::max(maxk, p->k[e]);
+			}
+		}
+	}
+	if (null_keys) {
+		if (mink > maxk) {
+			mink = maxk = 0;
+		}
+		for (auto &p : parts) {
+			for (size_t e = 0; e < p->k_null.size(); e++) {
+				if (p->k_null[e]) {
+					p->k[e] = mink;
+				}
 			}
 		}
 	}
@@ -2739,7 +2884,37 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 			(p < nx_parts ? parts[p] : parts_y[p - nx_parts]) = std::move(all[p]);
 		}
 	}
-	const size_t nxi = (size_t)cx.count, nyi = (size_t)cy.count;
+	if (null_keys) {
+		for (auto &p : parts) {
+			for (size_t e = 0; e < p->k_null.size(); e++) {
+				if (p->k_null[e]) {
+					p->k[e] = (int64_t)nkeys;
+				}
+			}
+		}
+		nkeys++;
+	}
+	const size_t nxi = (size_t)cx.count;
+	size_t nyi = (size_t)cy.count;
+	int64_t jouter = -1;
+	if (outer) {
+		if (cy.dict.empty()) {
+			if ((uint64_t)spec.many_outer_group - (uint64_t)cy.min < (uint64_t)cy.count) {
+				jouter = (int64_t)((uint64_t)spec.many_outer_group - (uint64_t)cy.min);
+			}
+		} else {
+			for (size_t j = 0; j < cy.dict.size() && jouter < 0; j++) {
+				if (cy.dict[j] == spec.many_outer_group) {
+					jouter = (int64_t)j;
+				}
+			}
+		}
+		if (jouter < 0) {
+			jouter = (int64_t)nyi++;
+		}
+	}
+	auto yvalue = [&](int64_t j) { return j < cy.count ? cy.value(j) : spec.many_outer_group; };
+	const size_t yrows = rows[1] + (outer ? 1 : 0);
 	if (nxi + nyi > (size_t)INT32_MAX) {
 		throw std::runtime_error("tessera: more than 2^31 - 1 group keys");
 	}
@@ -2774,10 +2949,24 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 	};
 	running(ox.get(), nxi);
 	running(oy.get(), nkeys);
-	std::vector<int32_t> xkey(rows[0]), yitem(rows[1]);
-	std::vector<double> xd(rows[0] * nd), yd(rows[1] * nd);
-	std::vector<int64_t> xi(rows[0] * ni), yi(rows[1] * ni);
-	std::vector<uint64_t> xm(masked ? rows[0] : 0), ym(masked ? rows[1] : 0);
+	std::vector<int32_t> xkey(rows[0]), yitem(yrows);
+	std::vector<double> xd(rows[0] * nd), yd(yrows * nd);
+	std::vector<int64_t> xi(rows[0] * ni), yi(yrows * ni);
+	std::vector<uint64_t> xm(masked ? rows[0] : 0), ym(masked ? yrows : 0);
+	std::vector<int64_t> xf(rows[0] * nrf), yf(yrows * nrf);
+	if (outer) {
+		yitem[rows[1]] = (int32_t)jouter;
+		const bool given = !spec.many_outer_v.empty();
+		for (size_t c = 0; c < nd; c++) {
+			yd[rows[1] * nd + c] = given ? spec.many_outer_v[dsum[c]] : 1.0;
+		}
+		for (size_t c = 0; c < ni; c++) {
+			yi[rows[1] * ni + c] = given ? spec.many_outer_iv[isum[c]] : 1;
+		}
+		if (masked) {
+			ym[rows[1]] = spec.many_outer_null & all_sums;
+		}
+	}
 	for (int side = 0; side < 2; side++) {
 		for (auto &p : side ? parts_y : parts) {
 #pragma omp parallel for num_threads(T) schedule(static)
@@ -2795,7 +2984,10 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 					(side ? yi : xi)[(size_t)at * ni + c] = p->sum_iv[isum[c]][e];
 				}
 				if (masked) {
-					(side ? ym : xm)[at] = p->sum_null.empty() ? 0 : p->sum_null[e] & all_sums;
+					(side ? ym : xm)[at] = p->sum_null.empty() ? 0 : p->sum_null[e] & kept_bits;
+				}
+				for (size_t c = 0; c < nrf; c++) {
+					(side ? yf : xf)[(size_t)at * nrf + c] = p->f[(size_t)e * nrf + c];
 				}
 			}
 		}
@@ -2816,7 +3008,7 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 	std::vector<uint64_t> products(T, 0);
 	std::vector<std::vector<__int128>> ranges(T, std::vector<__int128>(ni * 4, 0));
 	std::vector<std::vector<uint8_t>> ranged(T, std::vector<uint8_t>(ni * 2, 0));
-	bool check_pairs = false;
+	bool check_pairs = false, accum_pairs = false;
 	if (spec.float_errors && nd) {
 		ValueRange vr;
 		vr.rows = rows[0] + rows[1];
@@ -2842,7 +3034,19 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 		}
 		vr.max_abs = mx;
 		vr.min_abs = mn;
-		check_pairs = marked || vr.may_overflow() || vr.may_underflow();
+		accum_pairs = nacc > 0 && vr.accum_may_overflow();
+		check_pairs = marked || vr.may_overflow() || vr.may_underflow() || accum_pairs;
+	}
+	bool row_marked = false;
+	if (spec.many_row_errors && masked) {
+		for (const auto *m : {&xm, &ym}) {
+			const uint64_t *d = m->data();
+			const int64_t n = (int64_t)m->size();
+#pragma omp parallel for num_threads(T) schedule(static) reduction(|| : row_marked)
+			for (int64_t e = 0; e < n; e++) {
+				row_marked = row_marked || (d[e] & ROW_ERROR_MARK) != 0;
+			}
+		}
 	}
 	std::vector<int> pair_errors(T, 0);
 	std::vector<std::set<std::tuple<int32_t, int32_t, int>>> error_pairs(T);
@@ -2851,7 +3055,48 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 	if (pair_op) {
 		yval.resize(nyi);
 		for (size_t j = 0; j < nyi; j++) {
-			yval[j] = cy.value((int64_t)j);
+			yval[j] = yvalue((int64_t)j);
+		}
+	}
+	std::vector<std::vector<uint32_t>> ycode(dist_y.size());
+	if (!dist_y.empty()) {
+		if (rows[1] > (size_t)UINT32_MAX) {
+			throw std::runtime_error("tessera: a distinct count over more than 2^32 - 1 rows of the second input");
+		}
+		std::vector<int64_t> oj(nyi + 1, 0);
+		for (size_t q = 0; q < rows[1]; q++) {
+			oj[(size_t)yitem[q] + 1]++;
+		}
+		for (size_t j = 0; j < nyi; j++) {
+			oj[j + 1] += oj[j];
+		}
+		std::vector<uint32_t> by(rows[1]);
+		{
+			std::vector<int64_t> at(oj.begin(), oj.end() - 1);
+			for (size_t q = 0; q < rows[1]; q++) {
+				by[(size_t)at[yitem[q]]++] = (uint32_t)q;
+			}
+		}
+		for (size_t d = 0; d < dist_y.size(); d++) {
+			const size_t c = dist_y[d];
+			ycode[d].assign(yrows, 0);
+			std::vector<uint32_t> ord(by);
+#pragma omp parallel for num_threads(T) schedule(dynamic, 16)
+			for (int64_t j = 0; j < (int64_t)nyi; j++) {
+				if (poll(j)) {
+					continue;
+				}
+				uint32_t *b = ord.data() + oj[j], *e = ord.data() + oj[j + 1];
+				std::sort(b, e, [&](uint32_t l, uint32_t r) { return yi[(size_t)l * ni + c] < yi[(size_t)r * ni + c]; });
+				uint32_t code = 0;
+				for (uint32_t *it = b; it < e; it++) {
+					if (it == b || yi[(size_t)*it * ni + c] != yi[(size_t)it[-1] * ni + c]) {
+						code = (uint32_t)(it - ord.data());
+					}
+					ycode[d][*it] = code;
+				}
+			}
+			check();
 		}
 	}
 	OomFlag oom;
@@ -2861,13 +3106,21 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 		std::vector<double> ad;
 		std::vector<__int128> ai;
 		std::vector<uint64_t> cnt, had;
+		std::vector<AccumCell> accum;
 		std::vector<int32_t> touched;
+		std::vector<uint64_t> stamp, ybits;
+		std::vector<int64_t> ord;
+		std::vector<uint32_t> ycounted;
+		uint64_t run = 0;
 		bool ok = oom.run([&] {
 			ad.assign(nyi * nd, 0.0);
 			ai.assign(nyi * ni, 0);
 			cnt.assign(nyi, 0);
 			had.assign(masked ? nyi : 0, 0);
+			accum.assign(accum_pairs ? nyi * nacc : 0, AccumCell());
 			touched.reserve(1 << 16);
+			stamp.assign(dist_x.empty() ? 0 : nyi, 0);
+			ybits.assign(dist_y.empty() ? 0 : (rows[1] + 63) / 64, 0);
 		});
 		ChunkPtr spare;
 		Triple *cur = nullptr, *end = nullptr;
@@ -2910,10 +3163,29 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 			const int64_t xv = pair_op ? cx.value(i) : 0;
 			for (int64_t r = rb; r < re; r++) {
 				const int32_t key = xkey[r];
-				const int64_t b = key == 0 ? 0 : oy[key - 1].load(std::memory_order_relaxed), e = oy[key].load(std::memory_order_relaxed);
+				int64_t b = key == 0 ? 0 : oy[key - 1].load(std::memory_order_relaxed), e = oy[key].load(std::memory_order_relaxed);
+				if (b == e && outer) {
+					b = (int64_t)rows[1];
+					e = b + 1;
+				}
 				const double *vd = nd ? xd.data() + (size_t)r * nd : nullptr;
 				const int64_t *vi = ni ? xi.data() + (size_t)r * ni : nullptr;
+				bool matched = false;
+				uint64_t failed = 0;
+				const int64_t e0 = e;
 				for (int64_t q = b; q < e; q++) {
+					if (row_op && q != (int64_t)rows[1]) {
+						if (!row_pass(xf, yf, r, q)) {
+							failed++;
+							if (outer && q + 1 == e && !matched) {
+								q = (int64_t)rows[1] - 1;
+								e = (int64_t)rows[1] + 1;
+								failed--;
+							}
+							continue;
+						}
+						matched = true;
+					}
 					const int32_t j = yitem[q];
 					if (pair_op) {
 						const int64_t yv = yval[j];
@@ -2935,6 +3207,21 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 							}
 						}
 						touched.push_back(j);
+						for (size_t c = 0; accum_pairs && c < nacc; c++) {
+							accum[(size_t)j * nacc + c] = AccumCell();
+						}
+						if (minmax) {
+							for (size_t c = 0; c < nd; c++) {
+								if (dop[c]) {
+									ad[(size_t)j * nd + c] = dop[c] == 1 ? std::numeric_limits<double>::quiet_NaN() : -HUGE_VAL;
+								}
+							}
+							for (size_t c = 0; c < ni; c++) {
+								if (iop[c]) {
+									ai[(size_t)j * ni + c] = iop[c] == 1 ? int_max : int_min;
+								}
+							}
+						}
 					}
 					const uint64_t skip = masked ? xm[r] | ym[q] : 0;
 					if (masked) {
@@ -2945,11 +3232,31 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 					int f = 0;
 					if (check_pairs) {
 						for (size_t c = 0; c < nd; c++) {
+							const double pr = dvalue(dco[c], vd[c], wd[c]);
 							f |= skip & dbit[c] ? RowFloatErrors(vd[c], wd[c])
-							                    : PairFloatErrors(vd[c], wd[c]) | SumFloatError(ac[c], vd[c] * wd[c]);
+							                    : (dco[c] ? CombineFloatErrors(vd[c], wd[c], pr) : PairFloatErrors(vd[c], wd[c])) |
+							                          (dop[c] ? 0 : SumFloatError(ac[c], pr));
+							if (accum_pairs && dacc[c] >= 0 && !(skip & dbit[c])) {
+								f |= accum[(size_t)j * nacc + (size_t)dacc[c]].add(pr);
+							}
 						}
 					}
-					if (!skip) {
+					if (row_marked && (skip & ROW_ERROR_MARK)) {
+						f |= 4;
+					}
+					if (general) {
+						for (size_t c = 0; c < nd; c++) {
+							if (skip & dbit[c]) {
+								continue;
+							}
+							const double pr = dvalue(dco[c], vd[c], wd[c]);
+							if (!dop[c]) {
+								ac[c] += pr;
+							} else if (dop[c] == 1 ? nan_less(pr, ac[c]) : nan_less(ac[c], pr)) {
+								ac[c] = pr;
+							}
+						}
+					} else if (!skip) {
 						for (size_t c = 0; c < nd; c++) {
 							ac[c] += vd[c] * wd[c];
 						}
@@ -2960,7 +3267,7 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 							}
 						}
 					}
-					if (check_pairs) {
+					if (check_pairs || row_marked) {
 						if (f && !spec.pair_pass) {
 							pair_errors[tid] |= f;
 						} else if (f) {
@@ -2974,11 +3281,18 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 						__int128 *ax = ai.data() + (size_t)j * ni;
 						const int64_t *wi = yi.data() + (size_t)q * ni;
 						for (size_t c = 0; c < ni; c++) {
-							if (skip & ibit[c]) {
+							if ((skip | dist_bits) & ibit[c]) {
 								continue;
 							}
-							const __int128 pr = (__int128)vi[c] * wi[c];
-							ax[c] += pr;
+							const __int128 pr = ico[c] == 0   ? (__int128)vi[c] * wi[c]
+							                    : ico[c] == 1 ? (__int128)vi[c] + wi[c]
+							                    : ico[c] == 2 ? (__int128)vi[c] - wi[c]
+							                                  : (__int128)wi[c] - vi[c];
+							if (!iop[c]) {
+								ax[c] += pr;
+							} else if (iop[c] == 1 ? pr < ax[c] : pr > ax[c]) {
+								ax[c] = pr;
+							}
 							if (!seen[2 * c] || pr < rng[4 * c]) {
 								rng[4 * c] = pr;
 							}
@@ -2989,9 +3303,98 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 						}
 					}
 				}
-				made += (uint64_t)(e - b);
+				made += (uint64_t)(e0 - b) - failed;
 			}
 			products[tid] += made;
+			if (distinct && ok) {
+				auto pairs_of = [&](int64_t r, auto &&fn) {
+					const int32_t key = xkey[r];
+					int64_t b = key == 0 ? 0 : oy[key - 1].load(std::memory_order_relaxed), e = oy[key].load(std::memory_order_relaxed);
+					if (b == e && outer) {
+						b = (int64_t)rows[1];
+						e = b + 1;
+					}
+					bool matched = false;
+					for (int64_t q = b; q < e; q++) {
+						if (row_op && q != (int64_t)rows[1]) {
+							if (!row_pass(xf, yf, r, q)) {
+								if (outer && q + 1 == e && !matched) {
+									q = (int64_t)rows[1] - 1;
+									e = (int64_t)rows[1] + 1;
+								}
+								continue;
+							}
+							matched = true;
+						}
+						const int32_t j = yitem[q];
+						if (pair_op) {
+							const int64_t yv = yval[j];
+							const bool pass = pair_op == 1   ? xv < yv
+							                  : pair_op == 2 ? xv <= yv
+							                  : pair_op == 3 ? xv > yv
+							                  : pair_op == 4 ? xv >= yv
+							                                 : xv != yv;
+							if (!pass) {
+								continue;
+							}
+						}
+						fn(q, j);
+					}
+				};
+				ok = oom.run([&] {
+					for (size_t d = 0; d < dist_x.size(); d++) {
+						const size_t c = dist_x[d];
+						const bool add = dist_xsum[d];
+						const uint64_t bit = ibit[c];
+						ord.clear();
+						for (int64_t r = rb; r < re; r++) {
+							if (!masked || !(xm[r] & bit)) {
+								ord.push_back(r);
+							}
+						}
+						std::sort(ord.begin(), ord.end(),
+						          [&](int64_t l, int64_t r) { return xi[(size_t)l * ni + c] < xi[(size_t)r * ni + c]; });
+						for (size_t o = 0; o < ord.size(); o++) {
+							const int64_t r = ord[o];
+							if (o == 0 || xi[(size_t)r * ni + c] != xi[(size_t)ord[o - 1] * ni + c]) {
+								run++;
+							}
+							pairs_of(r, [&](int64_t q, int32_t j) {
+								if ((!masked || !(ym[q] & bit)) && stamp[j] != run) {
+									stamp[j] = run;
+									ai[(size_t)j * ni + c] += add ? (__int128)xi[(size_t)r * ni + c] : 1;
+								}
+							});
+						}
+					}
+					for (size_t d = 0; d < dist_y.size(); d++) {
+						const size_t c = dist_y[d];
+						const bool add = dist_ysum[d];
+						const uint64_t bit = ibit[c];
+						const uint32_t *code = ycode[d].data();
+						for (int64_t r = rb; r < re; r++) {
+							if (masked && (xm[r] & bit)) {
+								continue;
+							}
+							pairs_of(r, [&](int64_t q, int32_t j) {
+								if (masked && (ym[q] & bit)) {
+									return;
+								}
+								const uint32_t id = code[q];
+								if (!(ybits[id >> 6] >> (id & 63) & 1)) {
+									ybits[id >> 6] |= 1ull << (id & 63);
+									ycounted.push_back(id);
+									ai[(size_t)j * ni + c] += add ? (__int128)yi[(size_t)q * ni + c] : 1;
+								}
+							});
+						}
+						for (uint32_t id : ycounted) {
+							ybits[id >> 6] &= ~(1ull << (id & 63));
+						}
+						ycounted.clear();
+					}
+				});
+			}
 			for (int32_t j : touched) {
 				const uint64_t nulls = masked ? all_sums & ~had[j] : 0;
 				if (masked) {
@@ -3065,7 +3468,7 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 		qr.float_errors |= pair_errors[t];
 		for (auto &e : error_pairs[t]) {
 			if ((std::get<2>(e) & ~qr.float_errors) &&
-			    spec.pair_pass(spec.pair_ctx, cx.value(std::get<0>(e)), cy.value(std::get<1>(e)))) {
+			    spec.pair_pass(spec.pair_ctx, cx.value(std::get<0>(e)), yvalue(std::get<1>(e)))) {
 				qr.float_errors |= std::get<2>(e);
 			}
 		}
@@ -3093,7 +3496,7 @@ void run_query_many(std::vector<std::unique_ptr<QueryPart>> &parts, std::vector<
 		qr.side[i] = 0;
 	}
 	for (size_t j = 0; j < nyi; j++) {
-		qr.orig[nxi + j] = cy.value((int64_t)j);
+		qr.orig[nxi + j] = yvalue((int64_t)j);
 		qr.side[nxi + j] = 1;
 	}
 	if (spec.verbose) {

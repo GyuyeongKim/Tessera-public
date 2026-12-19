@@ -81,13 +81,28 @@ public final class TesseraNative {
   public static native void setGroupTop(long h, long k, int of);
   public static native void setSumLimit(long h, double limit);
   public static native void setMany(long h, int nSums, int pairOp);
-  public static native int addMany(long h, boolean second, long[] k, long[] x, double[] values, int n);
-  public static native int nextMany(long h, long[] x0, long[] x1, long[] cnt, double[] sums);
   public static native void setManyInt(long h, int m, boolean on);
+  public static native void setManyOp(long h, int m, int op);
+  public static native void setManyCombine(long h, int m, int how);
+  public static native void setManyDistinct(long h, int m, int of);
+  public static native void setManyDict(long h, int m, long d, int of);
+
+  public static native byte[] dictStringBytes(long d);
+
+  public static native long[] dictStringOffsets(long d);
   public static native int manyOverflow(long h, int m, int productBits, int sumBits);
+  public static native int stat(int op, long n, long[] sums, double[] value);
   public static native int addMany2(long h, boolean second, long[] k, long[] x, double[] values, long[] iv, long[] nulls, int n,
                                     int m);
   public static native int nextMany2(long h, long[] x0, long[] x1, long[] cnt, double[] sums, long[] isums, long[] nulls, int m);
+  public static native void setManyOuter(long h, long group, long nulls);
+  public static native void setManyOuterValues(long h, double[] values, long[] iv);
+  public static native void setManyRowErrors(long h, boolean on);
+  public static native int floatErrors(long h);
+  public static native int addManyNullKey(long h, long[] x, double[] values, long[] iv, long[] nulls, int n, int m);
+  public static native void setManyRowFilter(long h, int op);
+  public static native void setManyRowFilters(long h, int[] ops);
+  public static native int addManyFilter(long h, boolean second, long[] f, int n);
 
   public static native int next(long h, long[] x0, long[] x1, long[] vi, double[] vd);
   public static native int next2(long h, long[] x0, long[] x1, long[] cnt, long[] vi, double[] vd);

@@ -3,10 +3,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <new>
-#include <string>
 #include <vector>
 
 #include "tessera_c.h"
@@ -122,6 +122,46 @@ jarray strings(JNIEnv *env, jlong h, strings_fn f) {
     return r;
   } catch (const std::bad_alloc &) {
     throw_oom(env, "tessera: the group keys' strings");
+    return nullptr;
+  }
+}
+
+template <bool BYTES>
+jarray dict_strings(JNIEnv *env, jlong d) {
+  const tessera_dict_c *dc = (const tessera_dict_c *)d;
+  const size_t n = tessera_dict_size(dc);
+  size_t total = 0;
+  for (size_t c = 0; c < n; c++) {
+    size_t len = 0;
+    tessera_dict_str(dc, (int64_t)c, &len);
+    total += len;
+  }
+  if (total > (size_t)INT32_MAX || n + 1 > (size_t)INT32_MAX) {
+    throw_state(env, "tessera: a minimum's or maximum's strings exceed a Java array (2^31 - 1 bytes or strings)");
+    return nullptr;
+  }
+  try {
+    std::vector<char> b(total);
+    std::vector<int64_t> o(n + 1);
+    size_t at = 0;
+    for (size_t c = 0; c < n; c++) {
+      size_t len = 0;
+      const char *str = tessera_dict_str(dc, (int64_t)c, &len);
+      o[c] = (int64_t)at;
+      if (len) memcpy(b.data() + at, str, len);
+      at += len;
+    }
+    o[n] = (int64_t)at;
+    if (BYTES) {
+      jbyteArray r = env->NewByteArray((jsize)total);
+      if (r) env->SetByteArrayRegion(r, 0, (jsize)total, (const jbyte *)b.data());
+      return r;
+    }
+    jlongArray r = env->NewLongArray((jsize)(n + 1));
+    if (r) env->SetLongArrayRegion(r, 0, (jsize)(n + 1), (const jlong *)o.data());
+    return r;
+  } catch (const std::bad_alloc &) {
+    throw_oom(env, "tessera: a minimum's or maximum's strings");
     return nullptr;
   }
 }
@@ -265,37 +305,48 @@ JNIEXPORT void JNICALL Java_tessera_spark_TesseraNative_setMany(JNIEnv *, jclass
   tessera_c_set_many((tessera_query_c *)h, (size_t)n, pair_op);
 }
 
-JNIEXPORT jint JNICALL Java_tessera_spark_TesseraNative_addMany(JNIEnv *env, jclass, jlong h, jboolean second, jlongArray k,
-                                                                jlongArray x, jdoubleArray v, jint n) {
-  int rc = -1;
-  {
-    Pinned p(env);
-    jlong *a = (jlong *)p.pin(k, 0), *b = (jlong *)p.pin(x, 0);
-    jdouble *d = (jdouble *)p.pin(v, 0);
-    if (p.ok()) {
-      rc = tessera_c_add_many((tessera_query_c *)h, second ? 1 : 0, (int64_t *)a, (int64_t *)b, (double *)d, (size_t)n);
-    }
-  }
-  return rc;
-}
-
-JNIEXPORT jint JNICALL Java_tessera_spark_TesseraNative_nextMany(JNIEnv *env, jclass, jlong h, jlongArray x0, jlongArray x1,
-                                                                 jlongArray cnt, jdoubleArray v) {
-  const jsize cap = env->GetArrayLength(x0);
-  size_t n = 0;
-  {
-    Pinned p(env);
-    jlong *a = (jlong *)p.pin(x0, 0), *b = (jlong *)p.pin(x1, 0), *c = (jlong *)p.pin(cnt, 0);
-    jdouble *d = (jdouble *)p.pin(v, 0);
-    if (p.ok()) {
-      n = tessera_c_next_many((tessera_query_c *)h, (int64_t *)a, (int64_t *)b, (int64_t *)c, (double *)d, (size_t)cap);
-    }
-  }
-  return (jint)n;
-}
-
 JNIEXPORT void JNICALL Java_tessera_spark_TesseraNative_setManyInt(JNIEnv *, jclass, jlong h, jint m, jboolean on) {
   tessera_c_set_many_int((tessera_query_c *)h, (size_t)m, on ? 1 : 0);
+}
+
+JNIEXPORT void JNICALL Java_tessera_spark_TesseraNative_setManyOp(JNIEnv *, jclass, jlong h, jint m, jint op) {
+  tessera_c_set_many_op((tessera_query_c *)h, (size_t)m, op);
+}
+
+JNIEXPORT void JNICALL Java_tessera_spark_TesseraNative_setManyCombine(JNIEnv *, jclass, jlong h, jint m, jint how) {
+  tessera_c_set_many_combine((tessera_query_c *)h, (size_t)m, how);
+}
+
+JNIEXPORT void JNICALL Java_tessera_spark_TesseraNative_setManyDistinct(JNIEnv *, jclass, jlong h, jint m, jint of) {
+  tessera_c_set_many_distinct((tessera_query_c *)h, (size_t)m, of);
+}
+
+JNIEXPORT void JNICALL Java_tessera_spark_TesseraNative_setManyDict(JNIEnv *, jclass, jlong h, jint m, jlong d, jint of) {
+  tessera_c_set_many_dict((tessera_query_c *)h, (size_t)m, (tessera_dict_c *)d, of);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_tessera_spark_TesseraNative_dictStringBytes(JNIEnv *env, jclass, jlong d) {
+  return (jbyteArray)dict_strings<true>(env, d);
+}
+
+JNIEXPORT jlongArray JNICALL Java_tessera_spark_TesseraNative_dictStringOffsets(JNIEnv *env, jclass, jlong d) {
+  return (jlongArray)dict_strings<false>(env, d);
+}
+
+JNIEXPORT jint JNICALL Java_tessera_spark_TesseraNative_stat(JNIEnv *env, jclass, jint op, jlong n, jlongArray s,
+                                                             jdoubleArray value) {
+  if (!holds(env, s, 10, false) || !holds(env, value, 1, false)) {
+    throw_state(env, "tessera: stat arrays shorter than their values");
+    return -1;
+  }
+  jlong w[10];
+  env->GetLongArrayRegion(s, 0, 10, w);
+  int64_t v[10];
+  for (int i = 0; i < 10; i++) v[i] = (int64_t)w[i];
+  double d = 0;
+  const int rc = tessera_c_stat(op, (int64_t)n, v, &d);
+  env->SetDoubleArrayRegion(value, 0, 1, &d);
+  return rc;
 }
 
 JNIEXPORT jint JNICALL Java_tessera_spark_TesseraNative_manyOverflow(JNIEnv *, jclass, jlong h, jint m, jint product_bits,
@@ -327,6 +378,87 @@ JNIEXPORT jint JNICALL Java_tessera_spark_TesseraNative_addMany2(JNIEnv *env, jc
   return rc;
 }
 
+JNIEXPORT void JNICALL Java_tessera_spark_TesseraNative_setManyOuter(JNIEnv *, jclass, jlong h, jlong group, jlong nulls) {
+  tessera_c_set_many_outer((tessera_query_c *)h, (int64_t)group, (uint64_t)nulls);
+}
+
+JNIEXPORT void JNICALL Java_tessera_spark_TesseraNative_setManyRowErrors(JNIEnv *, jclass, jlong h, jboolean on) {
+  tessera_c_set_many_row_errors((tessera_query_c *)h, on ? 1 : 0);
+}
+
+JNIEXPORT jint JNICALL Java_tessera_spark_TesseraNative_floatErrors(JNIEnv *, jclass, jlong h) {
+  return tessera_c_float_errors((const tessera_query_c *)h);
+}
+
+JNIEXPORT void JNICALL Java_tessera_spark_TesseraNative_setManyOuterValues(JNIEnv *env, jclass, jlong h, jdoubleArray v,
+                                                                           jlongArray iv) {
+  auto *q = (tessera_query_c *)h;
+  jdouble *d = v ? env->GetDoubleArrayElements(v, nullptr) : nullptr;
+  jlong *i = iv ? env->GetLongArrayElements(iv, nullptr) : nullptr;
+  tessera_c_set_many_outer_values(q, (const double *)d, (const int64_t *)i);
+  if (d) env->ReleaseDoubleArrayElements(v, d, JNI_ABORT);
+  if (i) env->ReleaseLongArrayElements(iv, i, JNI_ABORT);
+}
+
+JNIEXPORT jint JNICALL Java_tessera_spark_TesseraNative_addManyNullKey(JNIEnv *env, jclass, jlong h, jlongArray x,
+                                                                       jdoubleArray v, jlongArray iv, jlongArray nulls,
+                                                                       jint n, jint m) {
+  int rc = -1;
+  const long long nm = (long long)n * m;
+  if (n < 0 || m <= 0 || !holds(env, x, n, false) || !holds(env, v, nm, true) || !holds(env, iv, nm, true) ||
+      !holds(env, nulls, n, true)) {
+    throw_state(env, "tessera: addManyNullKey arrays shorter than their rows");
+    return rc;
+  }
+  {
+    Pinned p(env);
+    jlong *b = (jlong *)p.pin(x, 0);
+    jdouble *d = (jdouble *)p.pin(v, 0);
+    jlong *i = iv ? (jlong *)p.pin(iv, 0) : nullptr;
+    jlong *m = nulls ? (jlong *)p.pin(nulls, 0) : nullptr;
+    if (p.ok()) {
+      rc = tessera_c_add_many_null_key((tessera_query_c *)h, (int64_t *)b, (double *)d, (const int64_t *)i,
+                                       (const uint64_t *)m, (size_t)n);
+    }
+  }
+  return rc;
+}
+
+JNIEXPORT void JNICALL Java_tessera_spark_TesseraNative_setManyRowFilter(JNIEnv *, jclass, jlong h, jint op) {
+  tessera_c_set_many_row_filter((tessera_query_c *)h, (int)op);
+}
+
+JNIEXPORT void JNICALL Java_tessera_spark_TesseraNative_setManyRowFilters(JNIEnv *env, jclass, jlong h, jintArray ops) {
+  const jsize n = ops ? env->GetArrayLength(ops) : 0;
+  if (n < 1 || n > TESSERA_C_MAX_ROW_FILTERS) {
+    throw_state(env, "tessera: setManyRowFilters takes 1 to 4 conditions");
+    return;
+  }
+  jint o[TESSERA_C_MAX_ROW_FILTERS];
+  env->GetIntArrayRegion(ops, 0, n, o);
+  int c[TESSERA_C_MAX_ROW_FILTERS];
+  for (jsize i = 0; i < n; i++) c[i] = (int)o[i];
+  tessera_c_set_many_row_filters((tessera_query_c *)h, c, (size_t)n);
+}
+
+JNIEXPORT jint JNICALL Java_tessera_spark_TesseraNative_addManyFilter(JNIEnv *env, jclass, jlong h, jboolean second,
+                                                                      jlongArray f, jint n) {
+  int rc = -1;
+  const size_t nf = std::max<size_t>(1, tessera_c_many_row_filters((const tessera_query_c *)h));
+  if (n < 0 || !holds(env, f, (long long)n * (long long)nf, false)) {
+    throw_state(env, "tessera: addManyFilter array shorter than its rows");
+    return rc;
+  }
+  {
+    Pinned p(env);
+    jlong *b = (jlong *)p.pin(f, 0);
+    if (p.ok()) {
+      rc = tessera_c_add_many_filter((tessera_query_c *)h, second ? 1 : 0, (const int64_t *)b, (size_t)n);
+    }
+  }
+  return rc;
+}
+
 JNIEXPORT jint JNICALL Java_tessera_spark_TesseraNative_nextMany2(JNIEnv *env, jclass, jlong h, jlongArray x0, jlongArray x1,
                                                                   jlongArray cnt, jdoubleArray v, jlongArray isums,
                                                                   jlongArray nulls, jint m) {
@@ -342,11 +474,17 @@ JNIEXPORT jint JNICALL Java_tessera_spark_TesseraNative_nextMany2(JNIEnv *env, j
     jlong *a = (jlong *)p.pin(x0, 0), *b = (jlong *)p.pin(x1, 0), *c = (jlong *)p.pin(cnt, 0);
     jdouble *d = (jdouble *)p.pin(v, 0);
     jlong *i = isums ? (jlong *)p.pin(isums, 0) : nullptr;
-    jlong *m = nulls ? (jlong *)p.pin(nulls, 0) : nullptr;
-    if (p.ok()) {
+    jlong *u = nulls ? (jlong *)p.pin(nulls, 0) : nullptr;
+    if (!p.ok()) {
+      n = (size_t)-1;
+    } else {
       n = tessera_c_next_many2((tessera_query_c *)h, (int64_t *)a, (int64_t *)b, (int64_t *)c, (double *)d, (int64_t *)i,
-                               (uint64_t *)m, (size_t)cap);
+                               (uint64_t *)u, (size_t)cap);
     }
+  }
+  if (n == (size_t)-1) {
+    throw_oom(env, "tessera: cannot pin the output arrays");
+    return 0;
   }
   return (jint)n;
 }

@@ -15,6 +15,7 @@
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -45,9 +46,11 @@
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/partition_stats.hpp"
 #include "duckdb/parallel/thread_context.hpp"
+#include "duckdb/parser/parsed_data/sample_options.hpp"
 #include "tessera_operator.hpp"
 #include "tessera.hpp"
 
+#include <array>
 #include <cmath>
 #include <functional>
 #include <unordered_map>
@@ -291,22 +294,69 @@ struct ScanSide {
 	LogicalFilter *filter = nullptr;
 	LogicalGet *get = nullptr;
 	LogicalOperator *bottom = nullptr;
+	bool whole = false;
+	bool padded = false;
+	LogicalFilter *pushed_from = nullptr;
+	vector<shared_ptr<Expression>> pushed;
 };
 
-static bool ScanBelow(LogicalOperator &child, ScanSide &s, bool opaque = false, bool eager = true) {
+static unique_ptr<Expression> OnScan(const Expression &e, const vector<Layer> &layers, idx_t at, LogicalGet &get) {
+	if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &b = e.Cast<BoundColumnRefExpression>().Binding();
+		if (at == layers.size()) {
+			return BaseColumn(get, b) == DConstants::INVALID_INDEX ? nullptr : e.Copy();
+		}
+		if (b.table_index != layers[at].index || b.column_index >= layers[at].exprs->size()) {
+			return nullptr;
+		}
+		return OnScan(*(*layers[at].exprs)[b.column_index], layers, at + 1, get);
+	}
+	if (e.GetExpressionClass() == ExpressionClass::BOUND_REF || e.IsVolatile() || e.HasSubquery() || e.HasParameter() ||
+	    e.IsAggregate() || e.IsWindow()) {
+		return nullptr;
+	}
+	auto copy = e.Copy();
+	bool ok = true;
+	ExpressionIterator::EnumerateChildren(*copy, [&](unique_ptr<Expression> &child) {
+		if (!ok) {
+			return;
+		}
+		auto c = OnScan(*child, layers, at, get);
+		if (!c) {
+			ok = false;
+			return;
+		}
+		child = std::move(c);
+	});
+	if (!ok) {
+		return nullptr;
+	}
+	return copy;
+}
+
+static bool ScanBelow(LogicalOperator &child, ScanSide &s, bool opaque = false, bool eager = true, bool filters = false) {
 	LogicalOperator *cur = &child;
+	idx_t pushed_at = 0;
 	while (cur->children.size() == 1) {
 		if (cur->type == LogicalOperatorType::LOGICAL_PROJECTION) {
 			s.layers.push_back(LayerOf(cur->Cast<LogicalProjection>()));
 		} else if (cur->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY && !s.eager && eager) {
 			s.eager = &cur->Cast<LogicalAggregate>();
 			s.layers.push_back({s.eager->group_index, &s.eager->groups});
+		} else if (filters && !s.pushed_from && cur->type == LogicalOperatorType::LOGICAL_FILTER &&
+		           !cur->HasProjectionMap() && cur->children[0]->type != LogicalOperatorType::LOGICAL_GET) {
+			s.pushed_from = &cur->Cast<LogicalFilter>();
+			pushed_at = s.layers.size();
 		} else {
 			break;
 		}
 		s.depth++;
 		cur = cur->children[0].get();
 	}
+	auto without_filters = [&]() {
+		s = ScanSide();
+		return ScanBelow(child, s, opaque, eager, false);
+	};
 	LogicalOperator *below = cur;
 	if (cur->type == LogicalOperatorType::LOGICAL_FILTER && cur->children.size() == 1 &&
 	    cur->children[0]->type == LogicalOperatorType::LOGICAL_GET) {
@@ -315,7 +365,17 @@ static bool ScanBelow(LogicalOperator &child, ScanSide &s, bool opaque = false, 
 	}
 	if (cur->type == LogicalOperatorType::LOGICAL_GET) {
 		s.get = &cur->Cast<LogicalGet>();
+		for (idx_t i = 0; s.pushed_from && i < s.pushed_from->expressions.size(); i++) {
+			auto p = OnScan(*s.pushed_from->expressions[i], s.layers, pushed_at, *s.get);
+			if (!p) {
+				return without_filters();
+			}
+			s.pushed.push_back(shared_ptr<Expression>(p.release()));
+		}
 		return true;
+	}
+	if (s.pushed_from) {
+		return without_filters();
 	}
 	if (!opaque) {
 		return false;
@@ -358,35 +418,66 @@ static bool IsCountStar(const Expression &e, AggregateStateExportMode mode) {
 	       !a.GetOrderBys() && a.StateExportMode() == mode;
 }
 
+static bool Declined(int line) {
+	static const bool trace = std::getenv("TESSERA_TRACE") != nullptr;
+	if (trace) {
+		fprintf(stderr, "tessera: no match at line %d\n", line);
+	}
+	return false;
+}
+
+static bool ExportsState(const LogicalAggregate &agg) {
+	for (auto &e : agg.expressions) {
+		if (e->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE &&
+		    e->Cast<BoundAggregateExpression>().StateExportMode() != AggregateStateExportMode::NONE) {
+			return true;
+		}
+	}
+	return false;
+}
+
 struct EagerAgg {
 	bool ok = false;
 	bool sum = false;
+	int minmax = 0;
 	bool avg = false;
 	LogicalType avg_input;
-	int side = 0;
 	Expression *arg = nullptr;
+	Expression *def = nullptr;
+	vector<Layer> below;
+	int whole = -1;
+	ColumnBinding mult;
+	LogicalType mult_type;
+	int stat = 0;
+	const BoundAggregateExpression *stat_agg = nullptr;
 };
 
-static Expression *BelowEager(Expression &e, const ScanSide &s) {
+static vector<Layer> UnderEager(const ScanSide &s) {
 	idx_t i = 0;
 	while (i < s.layers.size() && s.layers[i].exprs != &s.eager->groups) {
 		i++;
 	}
-	vector<Layer> rest(s.layers.begin() + MinValue<idx_t>(i + 1, s.layers.size()), s.layers.end());
+	return vector<Layer>(s.layers.begin() + MinValue<idx_t>(i + 1, s.layers.size()), s.layers.end());
+}
+
+static Expression *BelowEager(Expression &e, const ScanSide &s) {
 	int64_t off = 0;
-	auto out = ThroughProjections(e, rest, &off);
+	auto out = ThroughProjections(e, UnderEager(s), &off);
 	return off == 0 ? out : nullptr;
 }
 
+static bool CountColumn(LogicalOperator *op, ColumnBinding b);
 static EagerAgg EagerCount(const BoundAggregateExpression &ae, const vector<Layer> &above, const ScanSide &l,
-                           const ScanSide &r) {
+                           const ScanSide &r, bool computed = false, bool stats = false) {
 	EagerAgg res;
-	if (!l.eager || !r.eager || ae.Function().GetName() != "combine_aggr" || ae.GetChildren().size() != 2 ||
+	const int whole = l.whole ? 0 : r.whole ? 1 : -1;
+	const bool halves = whole < 0 ? l.eager && r.eager : (whole == 0 ? r.eager && !l.eager : l.eager && !r.eager);
+	if (!halves || (l.whole && r.whole) || ae.Function().GetName() != "combine_aggr" || ae.GetChildren().size() != 2 ||
 	    ae.IsDistinct() || ae.GetFilter() || ae.GetOrderBys()) {
 		return res;
 	}
 	for (auto *s : {&l, &r}) {
-		if (s->eager->grouping_sets.size() > 1 || !s->eager->grouping_functions.empty()) {
+		if (s->eager && (s->eager->grouping_sets.size() > 1 || !s->eager->grouping_functions.empty())) {
 			return res;
 		}
 	}
@@ -399,6 +490,9 @@ static EagerAgg EagerCount(const BoundAggregateExpression &ae, const vector<Laye
 		}
 		for (side = 0; side < 2; side++) {
 			auto &s = side == 0 ? l : r;
+			if (!s.eager) {
+				continue;
+			}
 			const Expression *c = cur;
 			for (auto &layer : s.layers) {
 				if (layer.exprs == &s.eager->groups) {
@@ -417,29 +511,85 @@ static EagerAgg EagerCount(const BoundAggregateExpression &ae, const vector<Laye
 		}
 		return nullptr;
 	};
-	int s0, s1;
-	auto state = output(*ae.GetChildren()[0], s0), count = output(*ae.GetChildren()[1], s1);
-	if (!state || !count || s0 == s1 || !IsCountStar(*count, AggregateStateExportMode::NONE) ||
+	int s0, s1 = -1;
+	auto state = output(*ae.GetChildren()[0], s0);
+	const Expression *count = nullptr;
+	if (whole < 0) {
+		count = output(*ae.GetChildren()[1], s1);
+	} else {
+		const Expression *cur = ae.GetChildren()[1].get();
+		for (auto &layer : above) {
+			if (!Step(cur, layer)) {
+				return res;
+			}
+		}
+		auto &ws = whole == 0 ? l : r;
+		if (!ws.bottom || cur->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+		    !IsIntegerKey(cur->GetReturnType())) {
+			return res;
+		}
+		const auto b = cur->Cast<BoundColumnRefExpression>().Binding();
+		bool of_whole = false;
+		for (auto &cb : ws.bottom->GetColumnBindings()) {
+			of_whole = of_whole || cb == b;
+		}
+		if (!of_whole || !CountColumn(ws.bottom, b)) {
+			return res;
+		}
+		res.whole = whole;
+		res.mult = b;
+		res.mult_type = cur->GetReturnType();
+		s1 = whole;
+	}
+	if (!state || s0 == s1 || (whole < 0 && (!count || !IsCountStar(*count, AggregateStateExportMode::NONE))) ||
 	    state->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
 		return res;
 	}
-	res.side = s0;
 	if (IsCountStar(*state, AggregateStateExportMode::STATE_EXPORT)) {
 		res.ok = true;
 		return res;
 	}
 	auto &a = state->Cast<BoundAggregateExpression>();
 	const auto &name = a.Function().GetName();
-	if ((name != "count" && name != "sum" && name != "avg") || a.GetChildren().size() != 1 || a.IsDistinct() ||
-	    a.GetFilter() || a.GetOrderBys() || a.StateExportMode() != AggregateStateExportMode::STATE_EXPORT) {
+	const int stat = name == "var_pop"                         ? 1
+	                 : name == "var_samp" || name == "variance"  ? 2
+	                 : name == "stddev_pop"                      ? 3
+	                 : name == "stddev_samp" || name == "stddev" ? 4
+	                                                             : 0;
+	if (stat) {
+		if (!stats || whole >= 0 || a.GetChildren().size() != 1 || a.IsDistinct() || a.GetFilter() || a.GetOrderBys() ||
+		    a.StateExportMode() != AggregateStateExportMode::STATE_EXPORT) {
+			return res;
+		}
+		res.stat = stat;
+		res.stat_agg = &a;
+		res.below = UnderEager(s0 == 0 ? l : r);
+		res.ok = true;
+		return res;
+	}
+	if ((name != "count" && name != "sum" && name != "avg" && name != "min" && name != "max") || a.GetChildren().size() != 1 ||
+	    a.IsDistinct() || a.GetFilter() || a.GetOrderBys() || a.StateExportMode() != AggregateStateExportMode::STATE_EXPORT) {
 		return res;
 	}
 	res.arg = BelowEager(*a.GetChildren()[0], s0 == 0 ? l : r);
+	res.minmax = name == "min" ? 1 : name == "max" ? 2 : 0;
 	res.sum = name == "sum" || name == "avg";
 	res.avg = name == "avg";
 	res.avg_input = a.GetChildren()[0]->GetReturnType();
-	res.ok = res.arg && res.arg->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
+	res.ok = res.arg && res.arg->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+	         (whole < 0 || (!res.minmax && !res.avg));
+	if (!res.ok && computed && !res.arg && whole < 0) {
+		res.def = a.GetChildren()[0].get();
+		res.below = UnderEager(s0 == 0 ? l : r);
+		res.ok = true;
+	}
 	return res;
+}
+
+static LogicalType SumOutType(const TesseraSum &ts) {
+	return ts.kind == TesseraSum::AVG || ts.kind == TesseraSum::STAT ? LogicalType::DOUBLE
+	       : ts.kind == TesseraSum::COUNT                           ? LogicalType::BIGINT
+	                                                                : ts.sum_type;
 }
 
 static LogicalAggregate *DistinctBelow(unique_ptr<LogicalOperator> *&slot, vector<Layer> &projs, idx_t &below) {
@@ -485,13 +635,22 @@ static bool DistinctGroups(LogicalAggregate &d, const vector<Layer> &projs, idx_
 	return nk == 1 && ng == 2;
 }
 
-static unique_ptr<LogicalOperator> TakeScan(unique_ptr<LogicalOperator> &child) {
+static unique_ptr<LogicalOperator> TakeScan(unique_ptr<LogicalOperator> &child, const ScanSide *side = nullptr) {
 	unique_ptr<LogicalOperator> *cur = &child;
 	while ((*cur)->type == LogicalOperatorType::LOGICAL_PROJECTION ||
-	       (*cur)->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+	       (*cur)->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
+	       (side && (*cur).get() == side->pushed_from)) {
 		cur = &(*cur)->children[0];
 	}
-	return std::move(*cur);
+	if (!side || side->pushed.empty()) {
+		return std::move(*cur);
+	}
+	auto f = make_uniq<LogicalFilter>();
+	for (auto &e : side->pushed) {
+		f->expressions.push_back(e->Copy());
+	}
+	f->children.push_back(std::move(*cur));
+	return std::move(f);
 }
 
 static unique_ptr<BaseStatistics> ColumnStats(ClientContext &context, LogicalGet &get, idx_t base_column) {
@@ -567,6 +726,16 @@ static bool IsFinalize(const Expression &e) {
 	return e.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 	       e.Cast<BoundFunctionExpression>().Function().GetName() == "finalize" &&
 	       e.Cast<BoundFunctionExpression>().GetChildren().size() == 1;
+}
+
+static bool IsCompressFunction(const Expression &e) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || e.Cast<BoundFunctionExpression>().GetChildren().empty()) {
+		return false;
+	}
+	auto &name = e.Cast<BoundFunctionExpression>().Function().GetName();
+	return name == "__internal_compressed_materialization_cast" || name == "__internal_decompress_string" ||
+	       name.StartsWith("__internal_compress_string_") || name.StartsWith("__internal_compress_integral_") ||
+	       name.StartsWith("__internal_decompress_integral_");
 }
 
 static bool ThrowsOnCell(const Expression &e) {
@@ -949,8 +1118,8 @@ static bool TryTessera(ClientContext &context, unique_ptr<LogicalOperator> &plan
                        bool *limited) {
 	auto &agg = plan->Cast<LogicalAggregate>();
 	if (agg.groups.size() != 2 || agg.expressions.size() > 1 || agg.grouping_sets.size() > 1 ||
-	    !agg.grouping_functions.empty()) {
-		return false;
+	    !agg.grouping_functions.empty() || ExportsState(agg)) {
+		return Declined(__LINE__);
 	}
 	vector<Layer> projs;
 	unique_ptr<LogicalOperator> *slot = &plan->children[0];
@@ -961,23 +1130,23 @@ static bool TryTessera(ClientContext &context, unique_ptr<LogicalOperator> &plan
 	idx_t dist_below = 0;
 	LogicalAggregate *dist = DistinctBelow(slot, projs, dist_below);
 	if ((*slot)->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
-		return false;
+		return Declined(__LINE__);
 	}
 	auto &join = (*slot)->Cast<LogicalComparisonJoin>();
 	ScanSide scan_l, scan_r;
 	if (join.join_type != JoinType::INNER || !AllComparisons(join) || !join.duplicate_eliminated_columns.empty() ||
 	    join.children.size() != 2 || !ScanBelow(*join.children[0], scan_l) || !ScanBelow(*join.children[1], scan_r) ||
 	    scan_l.filter || scan_r.filter) {
-		return false;
+		return Declined(__LINE__);
 	}
 	auto &gl = *scan_l.get;
 	auto &gr = *scan_r.get;
 	auto tl = gl.GetTable(), tr = gr.GetTable();
 	if (!tl || !tr || tl.get() != tr.get() || !SameTableFilters(gl, gr)) {
-		return false;
+		return Declined(__LINE__);
 	}
 	if (gl.extra_info.sample_options || gr.extra_info.sample_options) {
-		return false;
+		return Declined(__LINE__);
 	}
 	TesseraPlanInfo info;
 	auto g0e = ToScan(ThroughProjections(*agg.groups[0], projs, &info.x_off[0], &info.x_compress[0]), scan_l, scan_r, false,
@@ -986,51 +1155,51 @@ static bool TryTessera(ClientContext &context, unique_ptr<LogicalOperator> &plan
 	                  &info.x_off[1]);
 	SidePair x;
 	if (!g0e || !g1e || !SameColumnBothSides(*g0e, *g1e, gl, gr, x)) {
-		return false;
+		return Declined(__LINE__);
 	}
 	ColumnBinding g0 = g0e->Cast<BoundColumnRefExpression>().Binding();
 	info.x_bind = x.l;
-	info.x_type = agg.groups[0]->GetReturnType();
+	const LogicalType x_type = agg.groups[0]->GetReturnType();
 	info.x_str = IsStringKey(g0e->GetReturnType());
-	if (info.x_str ? !(info.x_compress[0] || info.x_type == g0e->GetReturnType()) || info.x_off[0] || info.x_off[1] ||
+	if (info.x_str ? !(info.x_compress[0] || x_type == g0e->GetReturnType()) || info.x_off[0] || info.x_off[1] ||
 	                     (bool)info.x_compress[0] != (bool)info.x_compress[1]
-	               : !IsOrderedKey(info.x_type) || !IsOrderedKey(g0e->GetReturnType()) || info.x_compress[0] ||
+	               : !IsOrderedKey(x_type) || !IsOrderedKey(g0e->GetReturnType()) || info.x_compress[0] ||
 	                     info.x_compress[1]) {
-		return false;
+		return Declined(__LINE__);
 	}
 	Expression *distinct_key = nullptr;
-	if (agg.expressions.empty()) {
-		info.distinct_only = true;
+	const bool distinct_only = agg.expressions.empty();
+	if (distinct_only) {
 		info.has_value = false;
 		if (push.min_value > 0 || push.topk > 0) {
-			return false;
+			return Declined(__LINE__);
 		}
 	} else if (agg.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
-		return false;
+		return Declined(__LINE__);
 	}
 	const bool eager = scan_l.eager || scan_r.eager;
 	if (eager) {
-		auto ea = info.distinct_only ? EagerAgg()
+		auto ea = distinct_only ? EagerAgg()
 		                             : EagerCount(agg.expressions[0]->Cast<BoundAggregateExpression>(), projs, scan_l, scan_r);
-		if (!ea.ok || ea.sum) {
-			return false;
+		if (!ea.ok || ea.sum || ea.minmax) {
+			return Declined(__LINE__);
 		}
 		int side;
 		idx_t base;
 		ColumnBinding b;
 		if (ea.arg && (!SideOf(*ea.arg, gl, gr, side, base, b) || !NoNulls(context, side == 0 ? gl : gr, base))) {
-			return false;
+			return Declined(__LINE__);
 		}
 	}
 	if (eager) {
 		info.has_value = false;
 		info.eager = true;
 		info.agg_type = LogicalType::BIGINT;
-	} else if (!info.distinct_only) {
+	} else if (!distinct_only) {
 		auto &ae = agg.expressions[0]->Cast<BoundAggregateExpression>();
 		if (ae.GetFilter() || ae.GetOrderBys() ||
 		    (ae.IsDistinct() && (ae.Function().GetName() != "count" || ae.GetChildren().size() != 1))) {
-			return false;
+			return Declined(__LINE__);
 		}
 		info.agg_type = ae.GetReturnType();
 		vector<Layer> below;
@@ -1040,7 +1209,7 @@ static bool TryTessera(ClientContext &context, unique_ptr<LogicalOperator> &plan
 			shared_ptr<Expression> str_compress;
 			distinct_key = ToScan(ThroughProjections(*ae.GetChildren()[0], projs, &off, &str_compress), scan_l, scan_r, true);
 			if (!distinct_key) {
-				return false;
+				return Declined(__LINE__);
 			}
 			info.has_value = false;
 			info.distinct_keys = true;
@@ -1050,7 +1219,7 @@ static bool TryTessera(ClientContext &context, unique_ptr<LogicalOperator> &plan
 		           prod->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 			auto &mul = prod->Cast<BoundFunctionExpression>();
 			if (mul.Function().GetName() != "*" || mul.GetChildren().size() != 2) {
-				return false;
+				return Declined(__LINE__);
 			}
 			int64_t voff[2] = {0, 0};
 			auto v0 = ToScan(ThroughProjections(WithoutDecimalWidening(*mul.GetChildren()[0]), below, &voff[0]), scan_l,
@@ -1058,27 +1227,26 @@ static bool TryTessera(ClientContext &context, unique_ptr<LogicalOperator> &plan
 			auto v1 = ToScan(ThroughProjections(WithoutDecimalWidening(*mul.GetChildren()[1]), below, &voff[1]), scan_l,
 			                 scan_r, false, &voff[1]);
 			if (voff[0] != 0 || voff[1] != 0) {
-				return false;
+				return Declined(__LINE__);
 			}
 			SidePair v;
 			if (!v0 || !v1 || !SameColumnBothSides(*v0, *v1, gl, gr, v)) {
-				return false;
+				return Declined(__LINE__);
 			}
 			info.has_value = true;
 			info.v_bind = v.l;
-			info.v_type = v0->GetReturnType();
-			if (!IsExactWeight(info.v_type) && info.v_type.id() != LogicalTypeId::DOUBLE &&
-			    info.v_type.id() != LogicalTypeId::FLOAT) {
-				return false;
+			const LogicalType v_type = v0->GetReturnType();
+			if (!IsExactWeight(v_type) && v_type.id() != LogicalTypeId::DOUBLE && v_type.id() != LogicalTypeId::FLOAT) {
+				return Declined(__LINE__);
 			}
-			info.v_int = IsExactWeight(info.v_type);
+			info.v_int = IsExactWeight(v_type);
 			info.prod_type = mul.GetReturnType();
 		} else {
-			return false;
+			return Declined(__LINE__);
 		}
 		auto at = info.agg_type.InternalType();
 		if (at != PhysicalType::INT64 && at != PhysicalType::INT128 && at != PhysicalType::DOUBLE) {
-			return false;
+			return Declined(__LINE__);
 		}
 	}
 	bool have_eq = false, have_cmp = false;
@@ -1088,14 +1256,14 @@ static bool TryTessera(ClientContext &context, unique_ptr<LogicalOperator> &plan
 			SidePair k;
 			auto kl = ToScan(&cond.GetLHS(), scan_l, scan_r, true), kr = ToScan(&cond.GetRHS(), scan_l, scan_r, true);
 			if (!kl || !kr || !SameColumnBothSides(*kl, *kr, gl, gr, k)) {
-				return false;
+				return Declined(__LINE__);
 			}
 			info.k_bind = k.l;
 			k_l = k.l;
 			k_r = k.r;
 			info.k_str = IsStringKey(kl->GetReturnType());
 			if (!info.k_str && !IsOrderedKey(kl->GetReturnType())) {
-				return false;
+				return Declined(__LINE__);
 			}
 			have_eq = true;
 			continue;
@@ -1109,7 +1277,7 @@ static bool TryTessera(ClientContext &context, unique_ptr<LogicalOperator> &plan
 			ColumnBinding left_b;
 			auto cl = ToScan(&cond.GetLHS(), scan_l, scan_r, true), cr = ToScan(&cond.GetRHS(), scan_l, scan_r, true);
 			if (!cl || !cr || !SameColumnBothSides(*cl, *cr, gl, gr, c, &left_b) || !(c.l == x.l)) {
-				return false;
+				return Declined(__LINE__);
 			}
 			ColumnBinding u = left_b;
 			if (gt) {
@@ -1128,41 +1296,41 @@ static bool TryTessera(ClientContext &context, unique_ptr<LogicalOperator> &plan
 			SidePair c;
 			auto cl = ToScan(&cond.GetLHS(), scan_l, scan_r, true), cr = ToScan(&cond.GetRHS(), scan_l, scan_r, true);
 			if (!cl || !cr || !SameColumnBothSides(*cl, *cr, gl, gr, c) || !(c.l == x.l)) {
-				return false;
+				return Declined(__LINE__);
 			}
 			info.mode = TesseraPairMode::NE;
 			have_cmp = true;
 			continue;
 		}
-		return false;
+		return Declined(__LINE__);
 	}
 	if (!have_eq || info.k_bind == info.x_bind || (info.has_value && (info.v_bind == info.k_bind))) {
-		return false;
+		return Declined(__LINE__);
 	}
 	if (distinct_key) {
 		int side;
 		idx_t base;
 		ColumnBinding b;
 		if (!SideOf(*distinct_key, gl, gr, side, base, b) || base != BaseColumn(gl, info.k_bind)) {
-			return false;
+			return Declined(__LINE__);
 		}
 	}
 	if (dist) {
-		if (info.has_value || info.distinct_only || info.eager || info.distinct_keys ||
+		if (info.has_value || distinct_only || info.eager || info.distinct_keys ||
 		    !DistinctGroups(*dist, projs, dist_below, scan_l, scan_r, {x.l, x.r}, {k_l, k_r})) {
-			return false;
+			return Declined(__LINE__);
 		}
 		info.distinct_keys = true;
 	}
 	if (!NoNulls(context, gl, BaseColumn(gl, info.x_bind)) ||
 	    (info.has_value && !NoNulls(context, gl, BaseColumn(gl, info.v_bind)))) {
-		return false;
+		return Declined(__LINE__);
 	}
 	if (!JoinExpands(context, Expansion(context, gl, BaseColumn(gl, info.k_bind), nullptr, 0), false)) {
 		if (limited) {
 			*limited = true;
 		}
-		return false;
+		return Declined(__LINE__);
 	}
 	auto join_owned = std::move(*slot);
 	auto agg_owned = unique_ptr_cast<LogicalOperator, LogicalAggregate>(std::move(plan));
@@ -1174,7 +1342,7 @@ static bool TryTessera(ClientContext &context, unique_ptr<LogicalOperator> &plan
 	}
 	info.min_value = push.min_value;
 	info.topk = push.topk;
-	if (push.group_topk > 0 && push.group_cols.size() == 1 && push.group_cols[0] < 2 && !info.distinct_only) {
+	if (push.group_topk > 0 && push.group_cols.size() == 1 && push.group_cols[0] < 2 && !distinct_only) {
 		info.group_topk = push.group_topk;
 		if (info.mode == TesseraPairMode::FULL || info.mode == TesseraPairMode::NE) {
 			info.group_of = TesseraGroupOf::EACH;
@@ -1191,6 +1359,7 @@ struct Input {
 	LogicalGet *get = nullptr;
 	LogicalOperator *op = nullptr;
 	vector<ColumnBinding> binds;
+	bool whole = false;
 };
 
 static idx_t InputColumn(const Input &in, const ColumnBinding &b) {
@@ -1219,11 +1388,7 @@ static bool SideOf(Expression &e, const Input &l, const Input &r, int &side, idx
 	return false;
 }
 
-static bool NoNulls(ClientContext &context, const Input &in, idx_t base) {
-	return in.get && NoNulls(context, *in.get, base);
-}
-
-static LogicalGet *ScanColumnOf(LogicalOperator *op, ColumnBinding b, idx_t &base) {
+static LogicalGet *ScanColumnOf(LogicalOperator *op, ColumnBinding b, idx_t &base, bool casts = false) {
 	while (op) {
 		switch (op->type) {
 		case LogicalOperatorType::LOGICAL_GET: {
@@ -1231,16 +1396,49 @@ static LogicalGet *ScanColumnOf(LogicalOperator *op, ColumnBinding b, idx_t &bas
 			base = BaseColumn(g, b);
 			return base == DConstants::INVALID_INDEX ? nullptr : &g;
 		}
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+			if (op->Cast<LogicalComparisonJoin>().join_type != JoinType::INNER || op->children.size() != 2) {
+				return nullptr;
+			}
+			LogicalOperator *from = nullptr;
+			for (auto &c : op->children) {
+				for (auto &cb : c->GetColumnBindings()) {
+					if (cb == b) {
+						from = c.get();
+					}
+				}
+			}
+			if (!from) {
+				return nullptr;
+			}
+			op = from;
+			continue;
+		}
 		case LogicalOperatorType::LOGICAL_PROJECTION:
 		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
 			const bool proj = op->type == LogicalOperatorType::LOGICAL_PROJECTION;
-			auto &exprs = proj ? op->expressions : op->Cast<LogicalAggregate>().groups;
-			const TableIndex index = proj ? op->Cast<LogicalProjection>().table_index : op->Cast<LogicalAggregate>().group_index;
-			if (b.table_index != index || b.column_index >= exprs.size() ||
-			    exprs[b.column_index]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			if (!proj && op->Cast<LogicalAggregate>().grouping_sets.size() > 1) {
 				return nullptr;
 			}
-			b = exprs[b.column_index]->Cast<BoundColumnRefExpression>().Binding();
+			auto &exprs = proj ? op->expressions : op->Cast<LogicalAggregate>().groups;
+			const TableIndex index = proj ? op->Cast<LogicalProjection>().table_index : op->Cast<LogicalAggregate>().group_index;
+			if (b.table_index != index || b.column_index >= exprs.size()) {
+				return nullptr;
+			}
+			const Expression *e = exprs[b.column_index].get();
+			while (proj && casts) {
+				if (BoundCastExpression::IsCast(*e) && !BoundCastExpression::IsTryCast(e->Cast<BoundFunctionExpression>())) {
+					e = &BoundCastExpression::Child(e->Cast<BoundFunctionExpression>());
+				} else if (IsCompressFunction(*e)) {
+					e = e->Cast<BoundFunctionExpression>().GetChildren()[0].get();
+				} else {
+					break;
+				}
+			}
+			if (e->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				return nullptr;
+			}
+			b = e->Cast<BoundColumnRefExpression>().Binding();
 			break;
 		}
 		case LogicalOperatorType::LOGICAL_WINDOW:
@@ -1262,13 +1460,89 @@ static LogicalGet *ScanColumnOf(LogicalOperator *op, ColumnBinding b, idx_t &bas
 	return nullptr;
 }
 
+static bool CountColumn(LogicalOperator *op, ColumnBinding b) {
+	while (op) {
+		switch (op->type) {
+		case LogicalOperatorType::LOGICAL_PROJECTION: {
+			auto &p = op->Cast<LogicalProjection>();
+			if (b.table_index != p.table_index || b.column_index >= p.expressions.size()) {
+				return false;
+			}
+			const Expression *e = p.expressions[b.column_index].get();
+			if (IsFinalize(*e)) {
+				e = e->Cast<BoundFunctionExpression>().GetChildren()[0].get();
+			}
+			if (e->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				return false;
+			}
+			b = e->Cast<BoundColumnRefExpression>().Binding();
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+			auto &a = op->Cast<LogicalAggregate>();
+			if (b.table_index != a.aggregate_index || b.column_index >= a.expressions.size() ||
+			    a.expressions[b.column_index]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+				return false;
+			}
+			auto &e = a.expressions[b.column_index]->Cast<BoundAggregateExpression>();
+			const auto &name = e.Function().GetName();
+			if (name == "count_star" || name == "count") {
+				return true;
+			}
+			if (name != "combine_aggr" || e.GetChildren().empty() ||
+			    e.GetChildren()[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				return false;
+			}
+			b = e.GetChildren()[0]->Cast<BoundColumnRefExpression>().Binding();
+			break;
+		}
+		case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+			if (op->Cast<LogicalComparisonJoin>().join_type != JoinType::INNER || op->children.size() != 2) {
+				return false;
+			}
+			LogicalOperator *from = nullptr;
+			for (auto &c : op->children) {
+				for (auto &cb : c->GetColumnBindings()) {
+					if (cb == b) {
+						from = c.get();
+					}
+				}
+			}
+			op = from;
+			continue;
+		}
+		case LogicalOperatorType::LOGICAL_FILTER:
+		case LogicalOperatorType::LOGICAL_ORDER_BY:
+		case LogicalOperatorType::LOGICAL_LIMIT:
+		case LogicalOperatorType::LOGICAL_TOP_N:
+			break;
+		default:
+			return false;
+		}
+		op = op->children.size() == 1 ? op->children[0].get() : nullptr;
+	}
+	return false;
+}
+
+static bool NoNulls(ClientContext &context, const Input &in, idx_t base) {
+	if (in.get) {
+		return NoNulls(context, *in.get, base);
+	}
+	if (!in.op || base >= in.binds.size()) {
+		return false;
+	}
+	idx_t at;
+	LogicalGet *g = ScanColumnOf(in.op, in.binds[base], at, in.whole);
+	return (g && NoNulls(context, *g, at)) || (in.whole && CountColumn(in.op, in.binds[base]));
+}
+
 static bool InputStats(ClientContext &context, const Input &in, const ColumnBinding &k, double &n, double &v) {
 	if (in.get) {
 		n = TableRows(context, *in.get);
 		v = ColumnDistinct(context, *in.get, BaseColumn(*in.get, k));
 	} else {
 		idx_t base;
-		LogicalGet *g = in.op->has_estimated_cardinality ? ScanColumnOf(in.op, k, base) : nullptr;
+		LogicalGet *g = in.op->has_estimated_cardinality ? ScanColumnOf(in.op, k, base, in.whole) : nullptr;
 		if (!g) {
 			return false;
 		}
@@ -1397,7 +1671,8 @@ static ScanSize SizeOfScan(ClientContext &context, LogicalGet &g) {
 	if (name == "pandas_scan" && size.rows > 0) {
 		size.parts.assign(idx_t(size.rows) / PANDAS_MORSEL_ROWS, PANDAS_MORSEL_ROWS);
 		size.parts.push_back(idx_t(size.rows) % PANDAS_MORSEL_ROWS);
-	} else if ((name == "parquet_scan" || name == "read_parquet") && g.function.get_partition_stats && local) {
+	} else if (((name == "parquet_scan" || name == "read_parquet") && g.function.get_partition_stats && local) ||
+	           (g.GetTable() && g.function.get_partition_stats && g.function.set_partitions_to_scan)) {
 		GetPartitionStatsInput input(g.function, g.bind_data.get());
 		for (auto &stats : g.function.get_partition_stats(context, input)) {
 			size.parts.push_back(stats.count);
@@ -1441,6 +1716,30 @@ struct NoReadAhead {
 	Value depth;
 };
 
+template <class F>
+static void ForEachKey(DataChunk &chunk, const vector<idx_t> &pos, Vector &hashes, vector<UnifiedVectorFormat> &keys, F &&f) {
+	const idx_t n = chunk.size();
+	VectorOperations::Hash(chunk.data[pos[0]], hashes, n);
+	for (idx_t c = 0; c < pos.size(); c++) {
+		if (c > 0) {
+			VectorOperations::CombineHash(hashes, chunk.data[pos[c]], n);
+		}
+		chunk.data[pos[c]].ToUnifiedFormat(keys[c]);
+	}
+	UnifiedVectorFormat h;
+	hashes.ToUnifiedFormat(h);
+	auto hash = UnifiedVectorFormat::GetData<hash_t>(h);
+	for (idx_t r = 0; r < n; r++) {
+		bool valid = true;
+		for (auto &k : keys) {
+			valid = valid && k.validity.RowIsValid(k.sel->get_index(r));
+		}
+		if (valid) {
+			f(hash[h.sel->get_index(r)]);
+		}
+	}
+}
+
 static void CountKeys(ClientContext &context, LogicalGet &g, const vector<idx_t> &pos, idx_t input, KeyCounter &counter,
                       idx_t &rows, idx_t half_rows[2], bool &whole, const vector<idx_t> &parts) {
 	vector<idx_t> projection;
@@ -1452,8 +1751,9 @@ static void CountKeys(ClientContext &context, LogicalGet &g, const vector<idx_t>
 		filters = g.table_filters.Copy();
 	}
 	TableFunctionInitInput init(g.bind_data.get(), g.GetColumnIds(), projection, filters.get());
+	const bool by_row_group = !parts.empty() && g.GetTable() && g.function.set_partitions_to_scan;
 	unique_ptr<GlobalTableFunctionState> global;
-	if (g.function.init_global) {
+	if (g.function.init_global && !by_row_group) {
 		unique_ptr<NoReadAhead> no_read_ahead;
 		if (!parts.empty()) {
 			no_read_ahead = make_uniq<NoReadAhead>(context);
@@ -1479,25 +1779,7 @@ static void CountKeys(ClientContext &context, LogicalGet &g, const vector<idx_t>
 		if (n == 0) {
 			return n;
 		}
-		VectorOperations::Hash(chunk.data[pos[0]], hashes, n);
-		for (idx_t c = 0; c < pos.size(); c++) {
-			if (c > 0) {
-				VectorOperations::CombineHash(hashes, chunk.data[pos[c]], n);
-			}
-			chunk.data[pos[c]].ToUnifiedFormat(keys[c]);
-		}
-		UnifiedVectorFormat h;
-		hashes.ToUnifiedFormat(h);
-		auto hash = UnifiedVectorFormat::GetData<hash_t>(h);
-		for (idx_t r = 0; r < n; r++) {
-			bool valid = true;
-			for (auto &k : keys) {
-				valid = valid && k.validity.RowIsValid(k.sel->get_index(r));
-			}
-			if (valid) {
-				counter.Add(hash[h.sel->get_index(r)], input, half);
-			}
-		}
+		ForEachKey(chunk, pos, hashes, keys, [&](hash_t hash) { counter.Add(hash, input, half); });
 		rows += n;
 		half_rows[half] += n;
 		return n;
@@ -1520,21 +1802,161 @@ static void CountKeys(ClientContext &context, LogicalGet &g, const vector<idx_t>
 		total += n;
 	}
 	double owed = 0;
-	for (auto part_rows : parts) {
-		local = g.function.init_local(execution, init, global.get());
-		data.local_state = local.get();
+	for (idx_t p = 0; p < parts.size(); p++) {
+		const idx_t part_rows = parts[p];
 		owed += double(SAMPLE_ROWS) * double(part_rows) / double(total);
+		if (by_row_group && (part_rows == 0 || owed < double(MinValue<idx_t>(part_rows, STANDARD_VECTOR_SIZE)))) {
+			continue;
+		}
+		unique_ptr<FunctionData> part_bind;
+		unique_ptr<GlobalTableFunctionState> part_global;
+		if (by_row_group) {
+			part_bind = g.bind_data->Copy();
+			g.function.set_partitions_to_scan(vector<idx_t> {p}, part_bind.get());
+			TableFunctionInitInput part_init(part_bind.get(), g.GetColumnIds(), projection, filters.get());
+			part_global = g.function.init_global(context, part_init);
+			local = g.function.init_local ? g.function.init_local(execution, part_init, part_global.get()) : nullptr;
+			data.bind_data = part_bind.get();
+			data.global_state = part_global.get();
+		} else {
+			local = g.function.init_local(execution, init, global.get());
+		}
+		data.local_state = local.get();
 		const idx_t half = half_rows[0] <= half_rows[1] ? 0 : 1;
 		idx_t left = part_rows;
 		while (left > 0 && owed >= double(MinValue<idx_t>(left, STANDARD_VECTOR_SIZE))) {
 			const idx_t n = read_chunk(half);
 			if (n == 0) {
-				return;
+				break;
 			}
 			owed -= double(n);
 			left -= MinValue(n, left);
 		}
+		if (by_row_group) {
+			local.reset();
+			data.local_state = nullptr;
+			data.global_state = nullptr;
+			data.bind_data = nullptr;
+		} else if (left > 0 && owed >= double(MinValue<idx_t>(left, STANDARD_VECTOR_SIZE))) {
+			return;
+		}
 	}
+}
+
+static constexpr idx_t SAMPLE_SEED = 2029;
+static bool SampledColumns(LogicalGet &g, const vector<ColumnBinding> &keys, vector<ColumnIndex> &columns,
+                           vector<LogicalType> &types) {
+	auto &ids = g.GetColumnIds();
+	for (auto &k : keys) {
+		if (k.table_index != g.table_index || k.column_index >= ids.size()) {
+			return false;
+		}
+		const idx_t c = ids[k.column_index].GetPrimaryIndex();
+		if (c >= g.returned_types.size() || ids[k.column_index].HasChildren()) {
+			return false;
+		}
+		columns.push_back(ids[k.column_index]);
+		types.push_back(g.returned_types[c]);
+	}
+	return true;
+}
+
+static bool SampledTogether(LogicalGet &gx, LogicalGet &gy, double rows) {
+	auto filtered = [](LogicalGet &g) {
+		return g.table_filters.HasFilters() || g.table_filters.HasMultiColumnFilters();
+	};
+	auto table_scan = [](LogicalGet &g) {
+		return g.GetTable() && g.function.init_global && g.function.GetDefinition()->GetName().GetIdentifierName() == "seq_scan";
+	};
+	return table_scan(gx) && table_scan(gy) && gx.GetTable().get() == gy.GetTable().get() && !filtered(gx) && !filtered(gy) &&
+	       rows > double(SAMPLE_ROWS);
+}
+
+static void SampleTableKeys(ClientContext &context, LogicalGet &g, const vector<ColumnBinding> &keys, idx_t input, double rate,
+                            KeyCounter &counter, idx_t &rows, vector<row_t> &units, std::unordered_map<hash_t, uint32_t> &in_unit,
+                            double &within) {
+	vector<ColumnIndex> columns;
+	vector<LogicalType> types;
+	SampledColumns(g, keys, columns, types);
+	vector<idx_t> pos;
+	for (idx_t c = 0; c < columns.size(); c++) {
+		pos.push_back(c);
+	}
+	columns.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+	types.push_back(LogicalType::ROW_TYPE);
+	SampleOptions options {int64_t(SAMPLE_SEED)};
+	options.method = SampleMethod::SYSTEM_SAMPLE;
+	options.is_percentage = true;
+	options.repeatable = true;
+	options.sample_size = Value::DOUBLE(100.0 * rate);
+	vector<idx_t> projection;
+	TableFunctionInitInput init(g.bind_data.get(), columns, projection, nullptr, &options);
+	auto global = g.function.init_global(context, init);
+	ThreadContext thread(context);
+	ExecutionContext execution(context, thread, nullptr);
+	auto local = g.function.init_local ? g.function.init_local(execution, init, global.get()) : nullptr;
+	TableFunctionInput data(g.bind_data.get(), local.get(), global.get());
+	DataChunk chunk;
+	chunk.Initialize(context, types);
+	Vector hashes(LogicalType::HASH);
+	vector<UnifiedVectorFormat> key_data(pos.size());
+	rows = 0;
+	while (true) {
+		chunk.Reset();
+		data.async_result = AsyncResultType::IMPLICIT;
+		g.function.function(context, data, chunk);
+		const idx_t n = chunk.size();
+		if (n == 0) {
+			return;
+		}
+		UnifiedVectorFormat ids;
+		chunk.data[pos.size()].ToUnifiedFormat(ids);
+		const row_t unit = UnifiedVectorFormat::GetData<row_t>(ids)[ids.sel->get_index(0)];
+		units.push_back(unit);
+		const hash_t unit_hash = Hash(unit);
+		ForEachKey(chunk, pos, hashes, key_data, [&](hash_t hash) {
+			counter.Add(hash, input, 0);
+			if (input == 0) {
+				in_unit[CombineHash(hash, unit_hash)]++;
+			} else {
+				auto it = in_unit.find(CombineHash(hash, unit_hash));
+				within += it == in_unit.end() ? 0.0 : double(it->second);
+			}
+		});
+		rows += n;
+	}
+}
+
+static double SampledExpansion(ClientContext &context, LogicalGet &gx, const vector<ColumnBinding> &kx, LogicalGet &gy,
+                               const vector<ColumnBinding> &ky, double rows) {
+	const double rate = double(SAMPLE_ROWS) / rows;
+	KeyCounter counter;
+	idx_t mx, my;
+	vector<row_t> ux, uy;
+	std::unordered_map<hash_t, uint32_t> in_unit;
+	double within = 0;
+	SampleTableKeys(context, gx, kx, 0, rate, counter, mx, ux, in_unit, within);
+	SampleTableKeys(context, gy, ky, 1, rate, counter, my, uy, in_unit, within);
+	if (ux != uy || mx != my) {
+		if (getenv("TESSERA_VERBOSE")) {
+			fprintf(stderr, "tessera: the two scans of one table read %zu and %zu vectors, not the same\n", ux.size(), uy.size());
+		}
+		return -1;
+	}
+	if (mx == 0) {
+		return 0;
+	}
+	double joined = 0;
+	for (auto &c : counter.cells) {
+		joined += double(c.n[0][0]) * double(c.n[1][0]);
+	}
+	const double p = double(mx) / rows;
+	const double pairs = (joined - within) / (p * p) + within / p;
+	if (getenv("TESSERA_VERBOSE")) {
+		fprintf(stderr, "tessera: read %llu of %.0f rows of one table in %zu vectors for both inputs, %.0f joined, %.0f in one vector\n",
+		        (unsigned long long)mx, rows, ux.size(), joined, within);
+	}
+	return pairs / (2 * rows);
 }
 
 static LogicalOperator *FindCTE(LogicalOperator *op, TableIndex index) {
@@ -1642,6 +2064,11 @@ static double MeasuredExpansion(ClientContext &context, LogicalGet &gx, const ve
 	}
 	const ScanSize size_x = SizeOfScan(context, gx), size_y = SizeOfScan(context, gy);
 	const double rows_x = size_x.rows, rows_y = size_y.rows;
+	vector<ColumnIndex> columns;
+	vector<LogicalType> types;
+	if (SampledTogether(gx, gy, rows_x) && SampledColumns(gx, kx, columns, types) && SampledColumns(gy, ky, columns, types)) {
+		return SampledExpansion(context, gx, kx, gy, ky, rows_x);
+	}
 	KeyCounter counter;
 	idx_t mx, my, hx[2], hy[2];
 	bool wx, wy;
@@ -1677,6 +2104,411 @@ static double MeasuredExpansion(ClientContext &context, LogicalGet &gx, const ve
 	return expansion;
 }
 
+static LogicalGet *ScanUnderJoins(ClientContext &context, const Input &in, const vector<ColumnBinding> &keys,
+                                  vector<ColumnBinding> &at_scan, double &share) {
+	if (in.get || !in.op || in.whole || !in.op->has_estimated_cardinality) {
+		return nullptr;
+	}
+	LogicalGet *scan = nullptr;
+	bool joined = false;
+	at_scan.clear();
+	for (auto &k : keys) {
+		LogicalOperator *op = in.op;
+		ColumnBinding b = k;
+		while (op && op->type != LogicalOperatorType::LOGICAL_GET) {
+			if (op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+				auto &p = op->Cast<LogicalProjection>();
+				if (b.table_index != p.table_index || b.column_index >= p.expressions.size()) {
+					return nullptr;
+				}
+				const Expression *e = p.expressions[b.column_index].get();
+				if (IsCompressFunction(*e)) {
+					e = e->Cast<BoundFunctionExpression>().GetChildren()[0].get();
+				}
+				if (e->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+					return nullptr;
+				}
+				b = e->Cast<BoundColumnRefExpression>().Binding();
+				op = op->children[0].get();
+			} else if (op->type == LogicalOperatorType::LOGICAL_FILTER) {
+				op = op->children[0].get();
+			} else if (op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+			           op->Cast<LogicalComparisonJoin>().join_type == JoinType::INNER && op->children.size() == 2) {
+				LogicalOperator *from = nullptr;
+				for (auto &c : op->children) {
+					for (auto &cb : c->GetColumnBindings()) {
+						if (cb == b) {
+							from = c.get();
+						}
+					}
+				}
+				joined = true;
+				op = from;
+			} else {
+				return nullptr;
+			}
+		}
+		if (!op || (scan && scan != op) || BaseColumn(op->Cast<LogicalGet>(), b) == DConstants::INVALID_INDEX) {
+			return nullptr;
+		}
+		scan = &op->Cast<LogicalGet>();
+		at_scan.push_back(b);
+	}
+	const double rows = scan ? TableRows(context, *scan) : -1;
+	if (!joined || rows <= 0) {
+		return nullptr;
+	}
+	share = std::min(1.0, double(in.op->estimated_cardinality) / rows);
+	return scan;
+}
+
+static double TryMeasuredExpansion(ClientContext &context, LogicalGet &gx, const vector<ColumnBinding> &kx, LogicalGet &gy,
+                                   const vector<ColumnBinding> &ky) {
+	try {
+		return MeasuredExpansion(context, gx, kx, gy, ky);
+	} catch (InterruptException &) {
+		throw;
+	} catch (std::exception &e) {
+		if (getenv("TESSERA_VERBOSE")) {
+			fprintf(stderr, "tessera: the rule could not read the inputs: %s\n", e.what());
+		}
+		return -1;
+	}
+}
+
+static bool SkewedJoinExpands(ClientContext &context, LogicalGet &gx, const vector<ColumnBinding> &kx, LogicalGet &gy,
+                              const vector<ColumnBinding> &ky) {
+	const double m = TryMeasuredExpansion(context, gx, kx, gy, ky);
+	return m >= 0 && MeasuredExpands(context, m);
+}
+
+static bool SignedRange(const LogicalType &t, __int128 &lo, __int128 &hi) {
+	switch (t.id()) {
+	case LogicalTypeId::TINYINT:
+		lo = NumericLimits<int8_t>::Minimum(), hi = NumericLimits<int8_t>::Maximum();
+		return true;
+	case LogicalTypeId::SMALLINT:
+		lo = NumericLimits<int16_t>::Minimum(), hi = NumericLimits<int16_t>::Maximum();
+		return true;
+	case LogicalTypeId::INTEGER:
+		lo = NumericLimits<int32_t>::Minimum(), hi = NumericLimits<int32_t>::Maximum();
+		return true;
+	case LogicalTypeId::BIGINT:
+		lo = NumericLimits<int64_t>::Minimum(), hi = NumericLimits<int64_t>::Maximum();
+		return true;
+	default:
+		return false;
+	}
+}
+
+static const Expression *IntegerCast(const Expression &e) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !IsIntegerKey(e.GetReturnType())) {
+		return nullptr;
+	}
+	auto &f = e.Cast<BoundFunctionExpression>();
+	const Expression *child = nullptr;
+	if (BoundCastExpression::IsCast(e)) {
+		if (BoundCastExpression::IsTryCast(f)) {
+			return nullptr;
+		}
+		child = &BoundCastExpression::Child(f);
+	} else if (f.Function().GetName() == "__internal_compressed_materialization_cast" && f.GetChildren().size() == 1) {
+		child = f.GetChildren()[0].get();
+	}
+	return child && IsIntegerKey(child->GetReturnType()) ? child : nullptr;
+}
+
+static bool IntBounds(ClientContext &context, const Expression &e, const Input &in, __int128 &lo, __int128 &hi) {
+	__int128 tlo, thi;
+	if (!SignedRange(e.GetReturnType(), tlo, thi)) {
+		return false;
+	}
+	switch (e.GetExpressionClass()) {
+	case ExpressionClass::BOUND_CONSTANT: {
+		auto &v = e.Cast<BoundConstantExpression>().GetValue();
+		if (v.IsNull()) {
+			return false;
+		}
+		lo = hi = v.GetValue<int64_t>();
+		break;
+	}
+	case ExpressionClass::BOUND_COLUMN_REF: {
+		if (!in.get) {
+			return false;
+		}
+		auto st = ColumnStats(context, *in.get, BaseColumn(*in.get, e.Cast<BoundColumnRefExpression>().Binding()));
+		if (!st || st->GetType().id() != e.GetReturnType().id() || !NumericStats::HasMinMax(*st)) {
+			return false;
+		}
+		lo = NumericStats::Min(*st).GetValue<int64_t>();
+		hi = NumericStats::Max(*st).GetValue<int64_t>();
+		break;
+	}
+	case ExpressionClass::BOUND_CASE: {
+		auto &c = e.Cast<BoundCaseExpression>();
+		if (!IntBounds(context, c.Else(), in, lo, hi)) {
+			return false;
+		}
+		for (auto &check : c.CaseChecks()) {
+			__int128 l, h;
+			if (!IntBounds(context, *check.then_expr, in, l, h)) {
+				return false;
+			}
+			lo = std::min(lo, l), hi = std::max(hi, h);
+		}
+		break;
+	}
+	case ExpressionClass::BOUND_OPERATOR: {
+		if (e.GetExpressionType() != ExpressionType::OPERATOR_COALESCE) {
+			return false;
+		}
+		bool ok = true, first = true;
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &c) {
+			__int128 l, h;
+			if (!ok || c.GetReturnType() != e.GetReturnType() || !IntBounds(context, c, in, l, h)) {
+				ok = false;
+				return;
+			}
+			lo = first ? l : std::min(lo, l), hi = first ? h : std::max(hi, h);
+			first = false;
+		});
+		if (!ok || first) {
+			return false;
+		}
+		break;
+	}
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &f = e.Cast<BoundFunctionExpression>();
+		auto &ch = f.GetChildren();
+		if (IntegerCast(e)) {
+			if (!IntBounds(context, *IntegerCast(e), in, lo, hi)) {
+				return false;
+			}
+			break;
+		}
+		if (BoundCastExpression::IsCast(e)) {
+			if (BoundCastExpression::IsTryCast(f) || !IntBounds(context, BoundCastExpression::Child(f), in, lo, hi)) {
+				return false;
+			}
+			break;
+		}
+		const auto &n = f.Function().GetName();
+		for (auto &c : ch) {
+			if (c->GetReturnType() != e.GetReturnType()) {
+				return false;
+			}
+		}
+		__int128 l0, h0, l1, h1;
+		if (n == "-" && ch.size() == 1) {
+			if (!IntBounds(context, *ch[0], in, l0, h0)) {
+				return false;
+			}
+			lo = -h0, hi = -l0;
+		} else if ((n == "+" || n == "-" || n == "*") && ch.size() == 2) {
+			if (!IntBounds(context, *ch[0], in, l0, h0) || !IntBounds(context, *ch[1], in, l1, h1)) {
+				return false;
+			}
+			if (n == "+") {
+				lo = l0 + l1, hi = h0 + h1;
+			} else if (n == "-") {
+				lo = l0 - h1, hi = h0 - l1;
+			} else {
+				const __int128 p[4] = {l0 * l1, l0 * h1, h0 * l1, h0 * h1};
+				lo = std::min(std::min(p[0], p[1]), std::min(p[2], p[3]));
+				hi = std::max(std::max(p[0], p[1]), std::max(p[2], p[3]));
+			}
+		} else {
+			return false;
+		}
+		break;
+	}
+	default:
+		return false;
+	}
+	return lo >= tlo && hi <= thi;
+}
+
+static bool DecimalStored(const Value &v, __int128 &out) {
+	if (v.IsNull() || v.type().id() != LogicalTypeId::DECIMAL) {
+		return false;
+	}
+	switch (v.type().InternalType()) {
+	case PhysicalType::INT16:
+		out = v.GetValueUnsafe<int16_t>();
+		return true;
+	case PhysicalType::INT32:
+		out = v.GetValueUnsafe<int32_t>();
+		return true;
+	case PhysicalType::INT64:
+		out = v.GetValueUnsafe<int64_t>();
+		return true;
+	default:
+		return false;
+	}
+}
+
+static __int128 Pow10(int n) {
+	__int128 p = 1;
+	while (n-- > 0) {
+		p *= 10;
+	}
+	return p;
+}
+
+static bool DecBounds(ClientContext &context, const Expression &e, const Input &in, __int128 &lo, __int128 &hi) {
+	const LogicalType &t = e.GetReturnType();
+	if (!IsDecimalWeight(t)) {
+		return false;
+	}
+	const int scale = DecimalType::GetScale(t);
+	const __int128 lim = Pow10(DecimalType::GetWidth(t)) - 1;
+	auto arg = [&](const Expression &c, __int128 &l, __int128 &h, int &s) {
+		if (c.GetReturnType().id() == LogicalTypeId::DECIMAL) {
+			s = DecimalType::GetScale(c.GetReturnType());
+			return DecBounds(context, c, in, l, h);
+		}
+		s = 0;
+		return IntBounds(context, c, in, l, h);
+	};
+	switch (e.GetExpressionClass()) {
+	case ExpressionClass::BOUND_CONSTANT:
+		if (!DecimalStored(e.Cast<BoundConstantExpression>().GetValue(), lo)) {
+			return false;
+		}
+		hi = lo;
+		break;
+	case ExpressionClass::BOUND_COLUMN_REF: {
+		lo = -lim, hi = lim;
+		if (in.get) {
+			auto st = ColumnStats(context, *in.get, BaseColumn(*in.get, e.Cast<BoundColumnRefExpression>().Binding()));
+			__int128 a, b;
+			if (st && st->GetType() == t && NumericStats::HasMinMax(*st) && DecimalStored(NumericStats::Min(*st), a) &&
+			    DecimalStored(NumericStats::Max(*st), b)) {
+				lo = a, hi = b;
+			}
+		}
+		break;
+	}
+	case ExpressionClass::BOUND_CASE: {
+		auto &c = e.Cast<BoundCaseExpression>();
+		if (c.Else().GetReturnType() != t || !DecBounds(context, c.Else(), in, lo, hi)) {
+			return false;
+		}
+		for (auto &check : c.CaseChecks()) {
+			__int128 l, h;
+			if (check.then_expr->GetReturnType() != t || !DecBounds(context, *check.then_expr, in, l, h)) {
+				return false;
+			}
+			lo = std::min(lo, l), hi = std::max(hi, h);
+		}
+		break;
+	}
+	case ExpressionClass::BOUND_OPERATOR: {
+		if (e.GetExpressionType() != ExpressionType::OPERATOR_COALESCE) {
+			return false;
+		}
+		bool ok = true, first = true;
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &c) {
+			__int128 l, h;
+			if (!ok || c.GetReturnType() != t || !DecBounds(context, c, in, l, h)) {
+				ok = false;
+				return;
+			}
+			lo = first ? l : std::min(lo, l), hi = first ? h : std::max(hi, h);
+			first = false;
+		});
+		if (!ok || first) {
+			return false;
+		}
+		break;
+	}
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &f = e.Cast<BoundFunctionExpression>();
+		auto &ch = f.GetChildren();
+		if (BoundCastExpression::IsCast(e)) {
+			if (BoundCastExpression::IsTryCast(f)) {
+				return false;
+			}
+			int s;
+			if (!arg(BoundCastExpression::Child(f), lo, hi, s) || s > scale) {
+				return false;
+			}
+			lo *= Pow10(scale - s), hi *= Pow10(scale - s);
+			break;
+		}
+		const auto &n = f.Function().GetName();
+		__int128 l0, h0, l1, h1;
+		int s0, s1;
+		if (n == "-" && ch.size() == 1) {
+			if (!arg(*ch[0], l0, h0, s0) || s0 != scale) {
+				return false;
+			}
+			lo = -h0, hi = -l0;
+		} else if ((n == "+" || n == "-") && ch.size() == 2) {
+			if (!arg(*ch[0], l0, h0, s0) || !arg(*ch[1], l1, h1, s1) || s0 != scale || s1 != scale) {
+				return false;
+			}
+			lo = n == "+" ? l0 + l1 : l0 - h1, hi = n == "+" ? h0 + h1 : h0 - l1;
+		} else if (n == "*" && ch.size() == 2) {
+			if (!arg(*ch[0], l0, h0, s0) || !arg(*ch[1], l1, h1, s1) || s0 + s1 != scale) {
+				return false;
+			}
+			const __int128 q[4] = {l0 * l1, l0 * h1, h0 * l1, h0 * h1};
+			lo = std::min(std::min(q[0], q[1]), std::min(q[2], q[3]));
+			hi = std::max(std::max(q[0], q[1]), std::max(q[2], q[3]));
+		} else {
+			return false;
+		}
+		break;
+	}
+	default:
+		return false;
+	}
+	return lo >= -lim && hi <= lim;
+}
+
+static bool NeverNull(ClientContext &context, const Expression &e, const Input &in) {
+	switch (e.GetExpressionClass()) {
+	case ExpressionClass::BOUND_CONSTANT:
+		return !e.Cast<BoundConstantExpression>().GetValue().IsNull();
+	case ExpressionClass::BOUND_COLUMN_REF:
+		return NoNulls(context, in, InputColumn(in, e.Cast<BoundColumnRefExpression>().Binding()));
+	case ExpressionClass::BOUND_CASE: {
+		auto &c = e.Cast<BoundCaseExpression>();
+		bool all = NeverNull(context, c.Else(), in);
+		for (auto &check : c.CaseChecks()) {
+			all = all && NeverNull(context, *check.then_expr, in);
+		}
+		return all;
+	}
+	case ExpressionClass::BOUND_OPERATOR: {
+		if (e.GetExpressionType() != ExpressionType::OPERATOR_COALESCE) {
+			return false;
+		}
+		bool any = false;
+		ExpressionIterator::EnumerateChildren(e, [&](const Expression &c) { any = any || NeverNull(context, c, in); });
+		return any;
+	}
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &f = e.Cast<BoundFunctionExpression>();
+		if (BoundCastExpression::IsCast(e)) {
+			return !BoundCastExpression::IsTryCast(f) && NeverNull(context, BoundCastExpression::Child(f), in);
+		}
+		const auto &n = f.Function().GetName();
+		if (n != "+" && n != "-" && n != "*") {
+			return false;
+		}
+		bool all = true;
+		for (auto &c : f.GetChildren()) {
+			all = all && NeverNull(context, *c, in);
+		}
+		return all;
+	}
+	default:
+		return false;
+	}
+}
+
 static bool MayThrow(ClientContext &context, const Expression &e, const Input &in) {
 	bool kids = false, kids_duck = false;
 	ExpressionIterator::EnumerateChildren(e, [&](const Expression &c) {
@@ -1690,13 +2522,44 @@ static bool MayThrow(ClientContext &context, const Expression &e, const Input &i
 		return false;
 	}
 	auto &f = e.Cast<BoundFunctionExpression>();
+	if (IsDecimalWeight(e.GetReturnType()) &&
+	    (BoundCastExpression::IsCast(e) ||
+	     ((f.Function().GetName() == "+" || f.Function().GetName() == "-" || f.Function().GetName() == "*") &&
+	      !f.GetChildren().empty() && f.GetChildren().size() <= 2))) {
+		__int128 lo, hi;
+		return !DecBounds(context, e, in, lo, hi);
+	}
+	if (IntegerCast(e)) {
+		__int128 lo, hi;
+		return !IntBounds(context, e, in, lo, hi);
+	}
 	if (f.Function().GetErrorMode() != FunctionErrors::CAN_THROW_RUNTIME_ERROR) {
 		return f.CanThrow() && !kids_duck;
 	}
-	if (BoundCastExpression::IsCast(e)) {
-		return true;
-	}
 	auto &ch = f.GetChildren();
+	auto bounds_raise = [&](idx_t at) {
+		if (!in.get || ch[at]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return true;
+		}
+		auto st = ColumnStats(context, *in.get, BaseColumn(*in.get, ch[at]->Cast<BoundColumnRefExpression>().Binding()));
+		if (!st || !NumericStats::HasMinMax(*st)) {
+			return true;
+		}
+		for (auto &bound : {NumericStats::Min(*st), NumericStats::Max(*st)}) {
+			auto probe = f.Copy();
+			probe->Cast<BoundFunctionExpression>().GetChildrenMutable()[at] = make_uniq<BoundConstantExpression>(bound);
+			try {
+				ExpressionExecutor::EvaluateScalar(context, *probe);
+			} catch (std::exception &) {
+				return true;
+			}
+		}
+		return false;
+	};
+	if (BoundCastExpression::IsCast(e)) {
+		return !(ch.size() == 1 && ch[0]->GetReturnType().id() == LogicalTypeId::DATE &&
+		         f.GetReturnType().id() == LogicalTypeId::TIMESTAMP && !bounds_raise(0));
+	}
 	const auto &n = f.Function().GetName();
 	auto constant = [&](idx_t i) -> const Value * {
 		return i < ch.size() && ch[i]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
@@ -1722,71 +2585,135 @@ static bool MayThrow(ClientContext &context, const Expression &e, const Input &i
 		if (!known || (t != LogicalTypeId::DATE && t != LogicalTypeId::TIMESTAMP)) {
 			return true;
 		}
-		if (part) {
+		return !part && bounds_raise(1);
+	}
+	const auto rt = f.GetReturnType().id();
+	if ((rt == LogicalTypeId::DOUBLE || rt == LogicalTypeId::FLOAT) &&
+	    (((n == "+" || n == "-" || n == "*" || n == "/") && ch.size() == 2) || (n == "-" && ch.size() == 1))) {
+		Value v;
+		if (context.TryGetCurrentSetting("ieee_floating_point_ops", v) && !v.IsNull() && BooleanValue::Get(v)) {
 			return false;
 		}
-		if (!in.get || ch[1]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		if (n != "/") {
 			return true;
 		}
-		auto st = ColumnStats(context, *in.get, BaseColumn(*in.get, ch[1]->Cast<BoundColumnRefExpression>().Binding()));
-		if (!st || !NumericStats::HasMinMax(*st)) {
-			return true;
+		if (context.TryGetCurrentSetting("error_on_division_by_zero", v) && !v.IsNull() && !BooleanValue::Get(v)) {
+			return false;
 		}
-		for (auto &bound : {NumericStats::Min(*st), NumericStats::Max(*st)}) {
-			auto probe = f.Copy();
-			probe->Cast<BoundFunctionExpression>().GetChildrenMutable()[1] = make_uniq<BoundConstantExpression>(bound);
-			try {
-				ExpressionExecutor::EvaluateScalar(context, *probe);
-			} catch (std::exception &) {
-				return true;
-			}
-		}
-		return false;
+		return !(constant(1) && constant(1)->GetValue<double>() != 0.0);
 	}
-	return true;
+	__int128 lo, hi;
+	return !((n == "+" || n == "-" || n == "*") && IntBounds(context, e, in, lo, hi));
 }
 
 static shared_ptr<Expression> ComputedGroup(ClientContext &context, Expression &e, const vector<Layer> &projs,
                                             ScanSide &l, ScanSide &r, const Input &gl, const Input &gr, int &side) {
 	vector<Layer> below;
 	Expression *def = Defined(e, projs, below);
-	if (def->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF || def->IsVolatile() || def->HasSubquery() ||
-	    def->HasParameter() || def->IsAggregate() || def->IsWindow()) {
+	if (def->IsVolatile() || def->HasSubquery() || def->HasParameter() || def->IsAggregate() || def->IsWindow()) {
 		return nullptr;
 	}
+	const bool plain = def->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF;
 	auto copy = def->Copy();
 	bool ok = true;
+	int inlined = 0;
 	side = -1;
-	std::function<void(unique_ptr<Expression> &)> map = [&](unique_ptr<Expression> &x) {
+	std::function<void(unique_ptr<Expression> &, const vector<Layer> &, ScanSide *)> map =
+	    [&](unique_ptr<Expression> &x, const vector<Layer> &layers, ScanSide *in) {
 		if (!ok) {
 			return;
 		}
 		if (x->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			const auto type = x->GetReturnType();
 			int64_t off = 0;
 			shared_ptr<Expression> str_compress;
-			auto sc = ToScan(ThroughProjections(*x, below, &off, &str_compress), l, r, false, &off);
+			auto *through = ThroughProjections(*x, layers, &off, &str_compress);
+			auto sc = in ? through : ToScan(through, l, r, false, &off);
 			int s;
 			idx_t base;
 			ColumnBinding b;
-			if (!sc || off != 0 || str_compress || !SideOf(*sc, gl, gr, s, base, b) || (side >= 0 && s != side)) {
-				ok = false;
-				return;
+			if (sc && off == 0 && !str_compress && SideOf(*sc, gl, gr, s, base, b)) {
+				if (side >= 0 && s != side) {
+					ok = false;
+					return;
+				}
+				side = s;
+				x = make_uniq<BoundColumnRefExpression>(sc->GetReturnType(), b);
+			} else {
+				vector<Layer> rest;
+				Expression *d = Defined(*x, layers, rest);
+				ScanSide *at = in;
+				if (d->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+					if (in || !rest.empty()) {
+						ok = false;
+						return;
+					}
+					auto &db = d->Cast<BoundColumnRefExpression>().Binding();
+					for (auto *sd : {&l, &r}) {
+						if (!sd->layers.empty() && db.table_index == sd->layers[0].index) {
+							at = sd;
+						}
+					}
+					if (!at || at->padded) {
+						ok = false;
+						return;
+					}
+					d = Defined(*d, at->layers, rest);
+				}
+				const bool cast = d->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+				                  d->Cast<BoundFunctionExpression>().Function().GetName() ==
+				                      "__internal_compressed_materialization_cast";
+				if (d->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF || (IsCompressFunction(*d) && !cast) ||
+				    d->IsVolatile() || d->HasSubquery() || d->HasParameter() || d->IsAggregate() || d->IsWindow() ||
+				    ++inlined > 8) {
+					ok = false;
+					return;
+				}
+				auto inner = d->Copy();
+				map(inner, rest, at);
+				if (!ok) {
+					return;
+				}
+				x = std::move(inner);
 			}
-			side = s;
-			x = make_uniq<BoundColumnRefExpression>(sc->GetReturnType(), b);
+			if (type != x->GetReturnType()) {
+				if (!IsIntegerKey(type) || !IsIntegerKey(x->GetReturnType())) {
+					ok = false;
+					return;
+				}
+				x = BoundCastExpression::AddCastToType(context, std::move(x), type);
+			}
 			return;
 		}
 		if (x->GetExpressionClass() == ExpressionClass::BOUND_REF) {
 			ok = false;
 			return;
 		}
-		ExpressionIterator::EnumerateChildren(*x, map);
+		ExpressionIterator::EnumerateChildren(*x, [&](unique_ptr<Expression> &c) { map(c, layers, in); });
 	};
-	map(copy);
-	if (!ok || side < 0 || MayThrow(context, *copy, side == 0 ? gl : gr)) {
+	map(copy, below, nullptr);
+	if (!ok || side < 0 || (plain && inlined == 0) || MayThrow(context, *copy, side == 0 ? gl : gr)) {
 		return nullptr;
 	}
 	return shared_ptr<Expression>(copy.release());
+}
+
+static bool OnNulls(ClientContext &context, const Expression &e, Value &out) {
+	auto copy = e.Copy();
+	std::function<void(unique_ptr<Expression> &)> nulls = [&](unique_ptr<Expression> &x) {
+		if (x->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			x = make_uniq<BoundConstantExpression>(Value(x->GetReturnType()));
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(*x, nulls);
+	};
+	nulls(copy);
+	try {
+		out = ExpressionExecutor::EvaluateScalar(context, *copy);
+	} catch (std::exception &) {
+		return false;
+	}
+	return true;
 }
 
 static shared_ptr<Expression> CastWeight(Expression &e, const vector<Layer> &layers, ScanSide &l, ScanSide &r,
@@ -1812,16 +2739,17 @@ static shared_ptr<Expression> CastWeight(Expression &e, const vector<Layer> &lay
 }
 
 static bool IsDistinctMarker(const BoundAggregateExpression &a);
+static bool IsSumDistinctMarker(const BoundAggregateExpression &a);
 
 static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> &plan, const TesseraPushdown &push,
                             Binder &binder, bool opaque = false, bool null_sums = false) {
 	auto &agg = plan->Cast<LogicalAggregate>();
-	if (agg.groups.size() < 2 || agg.expressions.empty() || agg.grouping_sets.size() > 1 || !agg.grouping_functions.empty()) {
-		return false;
+	if (agg.expressions.empty() || agg.grouping_sets.size() > 1 || !agg.grouping_functions.empty() || ExportsState(agg)) {
+		return Declined(__LINE__);
 	}
 	for (auto &e : agg.expressions) {
 		if (e->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
-			return false;
+			return Declined(__LINE__);
 		}
 	}
 	auto agg_is = [&](idx_t i, const char *name) {
@@ -1839,6 +2767,10 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 	};
 	vector<ManySum> many_sums;
 	bool int_sum_filtered = false;
+	bool has_minmax = false;
+	bool has_combine = false;
+	bool has_distinct = false;
+	bool has_stat = false;
 	for (idx_t i = 0; i < agg.expressions.size(); i++) {
 		if (!agg_is(i, "sum") && !agg_is(i, "avg")) {
 			continue;
@@ -1850,9 +2782,9 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		}
 		auto &m = agg.expressions[main_agg]->Cast<BoundAggregateExpression>();
 		auto &e = agg.expressions[i]->Cast<BoundAggregateExpression>();
-		if (e.GetChildren().size() != 1 || m.GetChildren().size() != 1 || e.IsDistinct() || e.GetFilter() ||
+		if (e.GetChildren().size() != 1 || m.GetChildren().size() != 1 || e.IsDistinct() || (e.GetFilter() && !null_sums) ||
 		    e.GetOrderBys()) {
-			return false;
+			return Declined(__LINE__);
 		}
 		many = many || !e.GetChildren()[0]->Equals(*m.GetChildren()[0]);
 	}
@@ -1861,7 +2793,7 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 	}
 	if (many ? (navg > 0 && !null_sums) || agg.expressions.size() > 200
 	         : (agg.expressions.size() > 3 || nsum > 1 || navg > 1 || (agg.expressions.size() == 3 && nsum + navg != 2))) {
-		return false;
+		return Declined(__LINE__);
 	}
 	const bool two = agg.expressions.size() >= 2 || navg > 0;
 	if (main_agg == DConstants::INVALID_INDEX) {
@@ -1876,23 +2808,43 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 	idx_t dist_below = 0;
 	LogicalAggregate *dist = DistinctBelow(slot, projs, dist_below);
 	if ((*slot)->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
-		return false;
+		return Declined(__LINE__);
 	}
 	auto &join = (*slot)->Cast<LogicalComparisonJoin>();
 	ScanSide scan_l, scan_r;
-	if (join.join_type != JoinType::INNER || !AllComparisons(join) || !join.duplicate_eliminated_columns.empty() ||
-	    join.children.size() != 2 || join.conditions.empty()) {
-		return false;
+	const bool outer = join.join_type == JoinType::LEFT || join.join_type == JoinType::RIGHT;
+	const int kept_side = join.join_type == JoinType::RIGHT ? 1 : 0;
+	if ((join.join_type != JoinType::INNER && !(outer && null_sums)) || !AllComparisons(join) ||
+	    !join.duplicate_eliminated_columns.empty() || join.children.size() != 2 || join.conditions.empty()) {
+		return Declined(__LINE__);
+	}
+	if (outer && dist) {
+		return Declined(__LINE__);
 	}
 	Input gl, gr;
 	for (idx_t s = 0; s < 2; s++) {
-		if (!ScanBelow(*join.children[s], s == 0 ? scan_l : scan_r, opaque)) {
-			return false;
+		if (!ScanBelow(*join.children[s], s == 0 ? scan_l : scan_r, opaque, true, true)) {
+			return Declined(__LINE__);
 		}
 	}
-	if ((scan_l.eager != nullptr) != (scan_r.eager != nullptr)) {
+	if (opaque && !null_sums && scan_l.eager && scan_r.eager && agg.expressions.size() == 1) {
+		auto &a0 = agg.expressions[0]->Cast<BoundAggregateExpression>();
+		if (!EagerCount(a0, projs, scan_l, scan_r).ok) {
+			for (idx_t s = 0; s < 2; s++) {
+				ScanSide whole;
+				whole.whole = true;
+				whole.bottom = join.children[s].get();
+				const EagerAgg t = s == 0 ? EagerCount(a0, projs, whole, scan_r) : EagerCount(a0, projs, scan_l, whole);
+				if (t.ok) {
+					(s == 0 ? scan_l : scan_r) = whole;
+					break;
+				}
+			}
+		}
+	}
+	if ((scan_l.eager != nullptr) != (scan_r.eager != nullptr) && !scan_l.whole && !scan_r.whole) {
 		if (!opaque) {
-			return false;
+			return Declined(__LINE__);
 		}
 		for (idx_t s = 0; s < 2; s++) {
 			ScanSide &ss = s == 0 ? scan_l : scan_r;
@@ -1911,11 +2863,12 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		} else {
 			in.op = ss.bottom;
 			in.binds = ss.bottom->GetColumnBindings();
+			in.whole = ss.whole;
 			any_opaque = true;
 		}
 	}
 	if (opaque && !any_opaque) {
-		return false;
+		return Declined(__LINE__);
 	}
 	TesseraPlanInfo info;
 	info.cross = true;
@@ -1930,6 +2883,8 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		bool text = false;
 	};
 	vector<GroupRef> groups;
+	vector<Value> pad_values;
+	(kept_side == 0 ? scan_r : scan_l).padded = outer;
 	for (idx_t g = 0; g < agg.groups.size(); g++) {
 		TesseraPlanInfo::TupleCol col;
 		auto ge = ToScan(ThroughProjections(*agg.groups[g], projs, &col.off, &col.compress), scan_l, scan_r, false,
@@ -1939,18 +2894,16 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 			col = TesseraPlanInfo::TupleCol();
 			ref.expr = ComputedGroup(context, *agg.groups[g], projs, scan_l, scan_r, gl, gr, ref.side);
 			if (!ref.expr) {
-				return false;
+				return Declined(__LINE__);
 			}
 			ref.base = DConstants::INVALID_INDEX;
 			col.nullable = true;
 			ge = ref.expr.get();
 		}
 		ref.type = ge->GetReturnType();
-		col.type = ref.type;
 		col.str = IsStringKey(ref.type);
 		if (IsTextKey(ref.type) && col.off == 0 && !col.compress && agg.groups[g]->GetReturnType() == ref.type) {
 			col.str = true;
-			col.type = LogicalType::VARCHAR;
 			col.compress = shared_ptr<Expression>(
 			    BoundCastExpression::AddCastToType(context, make_uniq<BoundReferenceExpression>(LogicalType::VARCHAR, 0),
 			                                       ref.type)
@@ -1958,17 +2911,59 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 			ref.text = true;
 		} else if (col.str ? col.off != 0 || (!col.compress && agg.groups[g]->GetReturnType() != ref.type)
 		                   : !IsOrderedKey(ref.type) || !IsOrderedKey(agg.groups[g]->GetReturnType()) || col.compress) {
-			return false;
+			return Declined(__LINE__);
 		}
-		const int sx = groups.empty() ? ref.side : groups[0].side;
+		const int sx = outer ? kept_side : groups.empty() ? ref.side : groups[0].side;
+		Value pad(ref.type);
+		if (outer && ref.side != kept_side && ref.expr) {
+			if (!OnNulls(context, *ref.expr, pad) ||
+			    (!pad.IsNull() && (ref.text || !(IsIntegerKey(ref.type) || ref.type.id() == LogicalTypeId::VARCHAR)))) {
+				return Declined(__LINE__);
+			}
+		}
+		pad_values.push_back(pad);
 		auto &cols = ref.side == sx ? info.xcols : info.ycols;
 		info.out_groups.emplace_back(ref.side == sx ? 0 : 1, cols.size());
 		cols.push_back(std::move(col));
 		groups.push_back(std::move(ref));
 	}
-	const int sx = groups[0].side;
-	if (info.xcols.empty() || info.ycols.empty()) {
-		return false;
+	const int sx = outer ? kept_side : groups.empty() ? 0 : groups[0].side;
+	const idx_t hidden = (info.xcols.empty() ? 1 : 0) + (info.ycols.empty() ? 1 : 0);
+	if (hidden > 0 && (scan_l.eager || scan_r.eager)) {
+		return Declined(__LINE__);
+	}
+	for (int on_x = 1; on_x >= 0; on_x--) {
+		auto &cols = on_x ? info.xcols : info.ycols;
+		if (!cols.empty()) {
+			continue;
+		}
+		GroupRef ref;
+		ref.side = on_x ? sx : 1 - sx;
+		ref.base = DConstants::INVALID_INDEX;
+		ref.type = LogicalType::BIGINT;
+		ref.expr = shared_ptr<Expression>(make_uniq<BoundConstantExpression>(Value::BIGINT(0)).release());
+		pad_values.push_back(Value::BIGINT(0));
+		info.out_groups.emplace_back(on_x ? 0 : 1, 0);
+		cols.emplace_back();
+		groups.push_back(std::move(ref));
+	}
+	if (agg.groups.empty()) {
+		for (auto &e : agg.expressions) {
+			auto &ae = e->Cast<BoundAggregateExpression>();
+			const bool count = ae.Function().GetName() == "count_star" || ae.Function().GetName() == "count";
+			if (count && ae.GetReturnType().id() != LogicalTypeId::BIGINT) {
+				return Declined(__LINE__);
+			}
+			info.scalar_zero.push_back(count);
+		}
+	}
+	if (outer) {
+		info.outer_y.assign(info.ycols.size(), Value());
+		for (idx_t g = 0; g < groups.size(); g++) {
+			if (info.out_groups[g].first == 1) {
+				info.outer_y[info.out_groups[g].second] = pad_values[g];
+			}
+		}
 	}
 	Input &gx = sx == 0 ? gl : gr, &gy = sx == 0 ? gr : gl;
 	auto group_of = [&](int side, const ColumnBinding &b, idx_t &which, idx_t &idx) {
@@ -1979,11 +2974,15 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 				return true;
 			}
 		}
-		return false;
+		return Declined(__LINE__);
 	};
 	vector<ColumnBinding> kx, ky;
 	vector<LogicalType> kxt, kyt;
 	vector<shared_ptr<Expression>> kxe, kye;
+	vector<std::array<ColumnBinding, 2>> row_b;
+	vector<std::array<LogicalType, 2>> row_t;
+	vector<std::array<shared_ptr<Expression>, 2>> row_e;
+	vector<bool> row_distinct;
 	for (auto &cond : join.conditions) {
 		const bool eq = cond.GetComparisonType() == ExpressionType::COMPARE_EQUAL;
 		const auto side_expr = [&](Expression &e) {
@@ -1997,15 +2996,15 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		shared_ptr<Expression> el, er;
 		const vector<Layer> none;
 		if ((!le || !SideOf(*le, gl, gr, sl, cl, bl)) &&
-		    !(eq && (el = ComputedGroup(context, cond.GetLHS(), none, scan_l, scan_r, gl, gr, sl)))) {
-			return false;
+		    !((eq || null_sums) && (el = ComputedGroup(context, cond.GetLHS(), none, scan_l, scan_r, gl, gr, sl)))) {
+			return Declined(__LINE__);
 		}
 		if ((!re || !SideOf(*re, gl, gr, sr, cr, br)) &&
-		    !(eq && (er = ComputedGroup(context, cond.GetRHS(), none, scan_l, scan_r, gl, gr, sr)))) {
-			return false;
+		    !((eq || null_sums) && (er = ComputedGroup(context, cond.GetRHS(), none, scan_l, scan_r, gl, gr, sr)))) {
+			return Declined(__LINE__);
 		}
-		if (sl == sr) {
-			return false;
+		if (sl == sr || sl < 0 || sr < 0) {
+			return Declined(__LINE__);
 		}
 		const bool left_x = sl == sx;
 		const ColumnBinding bx = left_x ? bl : br, by = left_x ? br : bl;
@@ -2016,7 +3015,7 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		const auto ct = cond.GetComparisonType();
 		if (ct == ExpressionType::COMPARE_EQUAL) {
 			if (!same_class) {
-				return false;
+				return Declined(__LINE__);
 			}
 			kx.push_back(bx);
 			ky.push_back(by);
@@ -2029,39 +3028,65 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		}
 		ExpressionType op = left_x ? ct : FlipComparisonExpression(ct);
 		idx_t wx, ix, wy, iy;
-		if (!same_class || !group_of(sx, bx, wx, ix) || !group_of(1 - sx, by, wy, iy) || wx != 0 || wy != 1 ||
-		    (op != ExpressionType::COMPARE_LESSTHAN && op != ExpressionType::COMPARE_LESSTHANOREQUALTO &&
-		     op != ExpressionType::COMPARE_GREATERTHAN && op != ExpressionType::COMPARE_GREATERTHANOREQUALTO &&
-		     op != ExpressionType::COMPARE_NOTEQUAL && op != ExpressionType::COMPARE_DISTINCT_FROM)) {
-			return false;
+		const bool of_groups = !outer && same_class && group_of(sx, bx, wx, ix) && group_of(1 - sx, by, wy, iy) &&
+		                       wx == 0 && wy == 1;
+		if (!of_groups) {
+			const bool distinct = op == ExpressionType::COMPARE_DISTINCT_FROM;
+			const int rop = op == ExpressionType::COMPARE_LESSTHAN                ? 1
+			                : op == ExpressionType::COMPARE_LESSTHANOREQUALTO     ? 2
+			                : op == ExpressionType::COMPARE_GREATERTHAN           ? 3
+			                : op == ExpressionType::COMPARE_GREATERTHANOREQUALTO  ? 4
+			                : op == ExpressionType::COMPARE_NOTEQUAL || distinct ? 5
+			                                                                      : 0;
+			const bool fl = (tx.id() == LogicalTypeId::DOUBLE || tx.id() == LogicalTypeId::FLOAT) && tx == ty;
+			const auto narrow = [](const LogicalType &t) {
+				return IsIntegerKey(t) && GetTypeIdSize(t.InternalType()) <= 4;
+			};
+			if (!null_sums || rop == 0 || info.row_ops.size() == 4 ||
+			    !((IsIntegerKey(tx) && IsIntegerKey(ty)) || (IsTemporalKey(tx) && tx == ty) || fl) ||
+			    (distinct && !(narrow(tx) && narrow(ty)))) {
+				return Declined(__LINE__);
+			}
+			info.row_ops.push_back(rop);
+			info.row_doubles.push_back(fl);
+			row_b.push_back({bx, by});
+			row_t.push_back({tx, ty});
+			row_e.push_back({left_x ? el : er, left_x ? er : el});
+			row_distinct.push_back(distinct);
+			continue;
+		}
+		if (op != ExpressionType::COMPARE_LESSTHAN && op != ExpressionType::COMPARE_LESSTHANOREQUALTO &&
+		    op != ExpressionType::COMPARE_GREATERTHAN && op != ExpressionType::COMPARE_GREATERTHANOREQUALTO &&
+		    op != ExpressionType::COMPARE_NOTEQUAL && op != ExpressionType::COMPARE_DISTINCT_FROM) {
+			return Declined(__LINE__);
 		}
 		if (IsTextKey(tx) && op != ExpressionType::COMPARE_NOTEQUAL && op != ExpressionType::COMPARE_DISTINCT_FROM) {
-			return false;
+			return Declined(__LINE__);
 		}
 		info.filters.push_back({ix, iy, op});
 	}
 	if (kx.empty()) {
-		return false;
+		return Declined(__LINE__);
 	}
 	info.nk = kx.size();
 	info.k_str = info.k_strs[0];
 	EagerAgg ea_count;
-	if (two && agg.expressions.size() >= 2 && (scan_l.eager || scan_r.eager)) {
-		const EagerAgg e0 = EagerCount(agg.expressions[0]->Cast<BoundAggregateExpression>(), projs, scan_l, scan_r);
-		const EagerAgg e1 = EagerCount(agg.expressions[1]->Cast<BoundAggregateExpression>(), projs, scan_l, scan_r);
-		if (!e0.ok || !e1.ok || e0.sum == e1.sum) {
-			return false;
+	if (two && !many && agg.expressions.size() >= 2 && (scan_l.eager || scan_r.eager)) {
+		const EagerAgg e0 = EagerCount(agg.expressions[0]->Cast<BoundAggregateExpression>(), projs, scan_l, scan_r, true);
+		const EagerAgg e1 = EagerCount(agg.expressions[1]->Cast<BoundAggregateExpression>(), projs, scan_l, scan_r, true);
+		if (!e0.ok || !e1.ok || e0.sum == e1.sum || e0.minmax || e1.minmax || (e0.sum ? e1 : e0).def) {
+			return Declined(__LINE__);
 		}
 		main_agg = e0.sum ? 0 : 1;
 		ea_count = e0.sum ? e1 : e0;
 		info.count_first = main_agg == 1;
 	}
 	auto &ae = agg.expressions[main_agg]->Cast<BoundAggregateExpression>();
-	const bool ae_distinct = ae.IsDistinct() || IsDistinctMarker(ae);
-	if (ae.GetFilter() || ae.GetOrderBys() ||
+	const bool ae_distinct = !null_sums && (ae.IsDistinct() || IsDistinctMarker(ae));
+	if ((ae.GetFilter() && !null_sums) || ae.GetOrderBys() ||
 	    (ae_distinct && ((ae.IsDistinct() && ae.Function().GetName() != "count") || ae.GetChildren().size() != 1 ||
 	                     info.nk != 1))) {
-		return false;
+		return Declined(__LINE__);
 	}
 	if (ae_distinct) {
 		int64_t off = 0;
@@ -2071,20 +3096,27 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		idx_t c;
 		ColumnBinding b;
 		if (!dk || !SideOf(*dk, gl, gr, s, c, b) || kxe[0] || kye[0] || !(b == kx[0] || b == ky[0])) {
-			return false;
+			return Declined(__LINE__);
 		}
 		info.distinct_keys = true;
 	}
 	const bool eager = scan_l.eager || scan_r.eager;
-	const EagerAgg ea = eager ? EagerCount(ae, projs, scan_l, scan_r) : EagerAgg();
-	if ((eager && !ea.ok) || (eager && many)) {
-		return false;
+	if (!info.row_ops.empty() && (eager || dist)) {
+		return Declined(__LINE__);
+	}
+	const EagerAgg ea = eager && !many ? EagerCount(ae, projs, scan_l, scan_r, true) : EagerAgg();
+	if (eager && (many ? !null_sums : !ea.ok || ea.minmax != 0)) {
+		return Declined(__LINE__);
+	}
+	if (outer && eager) {
+		return Declined(__LINE__);
 	}
 	info.agg_type = eager ? LogicalType::BIGINT : ae.GetReturnType();
 	ColumnBinding vb[2];
 	LogicalType vt[2];
 	bool has_w[2] = {false, false};
 	shared_ptr<Expression> vcast[2];
+	bool vcomp[2] = {false, false};
 	vector<Layer> below;
 	Expression *arg = ae.GetChildren().size() == 1 ? Defined(*ae.GetChildren()[0], projs, below) : nullptr;
 	auto weight = [&](Expression &e, vector<Layer> &layers) -> bool {
@@ -2094,38 +3126,84 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		idx_t c;
 		ColumnBinding b;
 		shared_ptr<Expression> cast;
+		bool computed = false;
 		if (voff != 0 || !ve || !SideOf(*ve, gl, gr, s, c, b)) {
 			cast = CastWeight(e, layers, scan_l, scan_r, gl, gr, s, b);
 			if (!cast) {
-				return false;
+				cast = ComputedGroup(context, e, layers, scan_l, scan_r, gl, gr, s);
+				if (!cast || (outer && s != kept_side) || !NeverNull(context, *cast, s == 0 ? gl : gr)) {
+					return Declined(__LINE__);
+				}
+				computed = true;
 			}
 		}
 		const idx_t side = s == sx ? 0 : 1;
 		if (has_w[side]) {
-			return false;
+			return Declined(__LINE__);
 		}
 		has_w[side] = true;
 		vb[side] = b;
 		vcast[side] = cast;
+		vcomp[side] = computed;
 		vt[side] = cast ? cast->GetReturnType() : ve->GetReturnType();
 		return IsExactWeight(vt[side]) || vt[side].id() == LogicalTypeId::DOUBLE || vt[side].id() == LogicalTypeId::FLOAT;
 	};
 	if (many) {
 		info.has_value = false;
+		info.eager = eager;
 		info.agg_type = LogicalType::BIGINT;
+	} else if (eager && ea.whole >= 0) {
+		const idx_t ws = ea.whole == sx ? 0 : 1;
+		has_w[ws] = true;
+		vb[ws] = ea.mult;
+		vt[ws] = ea.mult_type;
+		if (ea.sum) {
+			int s;
+			idx_t c;
+			ColumnBinding b;
+			if (!SideOf(*ea.arg, gl, gr, s, c, b) || s == ea.whole) {
+				return Declined(__LINE__);
+			}
+			has_w[1 - ws] = true;
+			vb[1 - ws] = b;
+			vt[1 - ws] = ea.arg->GetReturnType();
+			if (!IsIntegerKey(vt[1 - ws]) && vt[1 - ws].id() != LogicalTypeId::DOUBLE) {
+				return Declined(__LINE__);
+			}
+			info.prod_type = info.agg_type = IsIntegerKey(vt[1 - ws]) ? LogicalType::HUGEINT : LogicalType::DOUBLE;
+		} else {
+			int s;
+			idx_t c;
+			ColumnBinding b;
+			if (ea.arg && (!SideOf(*ea.arg, gl, gr, s, c, b) || !NoNulls(context, s == 0 ? gl : gr, c))) {
+				return Declined(__LINE__);
+			}
+			info.prod_type = LogicalType::BIGINT;
+			info.agg_type = LogicalType::HUGEINT;
+		}
+		info.has_value = true;
+		info.eager = true;
 	} else if (eager && ea.sum) {
 		int s;
 		idx_t c;
 		ColumnBinding b;
-		if (!SideOf(*ea.arg, gl, gr, s, c, b)) {
-			return false;
+		shared_ptr<Expression> comp;
+		if (!ea.arg) {
+			comp = ComputedGroup(context, *ea.def, ea.below, scan_l, scan_r, gl, gr, s);
+			if (!comp || (outer && s != kept_side) || !NeverNull(context, *comp, s == 0 ? gl : gr)) {
+				return Declined(__LINE__);
+			}
+		} else if (!SideOf(*ea.arg, gl, gr, s, c, b)) {
+			return Declined(__LINE__);
 		}
 		const idx_t side = s == sx ? 0 : 1;
 		has_w[side] = true;
 		vb[side] = b;
-		vt[side] = ea.arg->GetReturnType();
+		vcast[side] = comp;
+		vcomp[side] = comp != nullptr;
+		vt[side] = comp ? comp->GetReturnType() : ea.arg->GetReturnType();
 		if (!IsExactWeight(vt[side]) && vt[side].id() != LogicalTypeId::DOUBLE && vt[side].id() != LogicalTypeId::FLOAT) {
-			return false;
+			return Declined(__LINE__);
 		}
 		info.has_value = true;
 		info.eager = true;
@@ -2133,12 +3211,20 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		info.agg_type = IsIntegerKey(vt[side])      ? LogicalType::HUGEINT
 		                : IsDecimalWeight(vt[side]) ? LogicalType::DECIMAL(38, DecimalType::GetScale(vt[side]))
 		                                            : LogicalType::DOUBLE;
+	} else if (eager && ea.def) {
+		int s;
+		auto comp = ComputedGroup(context, *ea.def, ea.below, scan_l, scan_r, gl, gr, s);
+		if (!comp || (outer && s != kept_side) || !NeverNull(context, *comp, s == 0 ? gl : gr)) {
+			return Declined(__LINE__);
+		}
+		info.has_value = false;
+		info.eager = true;
 	} else if (eager && ea.arg) {
 		int s;
 		idx_t c;
 		ColumnBinding b;
 		if (!SideOf(*ea.arg, gl, gr, s, c, b) || !NoNulls(context, s == 0 ? gl : gr, c)) {
-			return false;
+			return Declined(__LINE__);
 		}
 		info.has_value = false;
 		info.eager = true;
@@ -2149,19 +3235,27 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 	           arg->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
 	           arg->Cast<BoundFunctionExpression>().Function().GetName() == "*") {
 		auto &mul = arg->Cast<BoundFunctionExpression>();
-		if (mul.GetChildren().size() != 2 || !weight(*mul.GetChildren()[0], below) || !weight(*mul.GetChildren()[1], below)) {
-			return false;
+		if (mul.GetChildren().size() == 2 && weight(*mul.GetChildren()[0], below) && weight(*mul.GetChildren()[1], below)) {
+			info.prod_type = mul.GetReturnType();
+		} else {
+			for (idx_t s = 0; s < 2; s++) {
+				has_w[s] = vcomp[s] = false;
+				vcast[s] = nullptr;
+			}
+			if (!weight(*ae.GetChildren()[0], projs)) {
+				return Declined(__LINE__);
+			}
+			info.prod_type = vt[has_w[0] ? 0 : 1];
 		}
 		info.has_value = true;
-		info.prod_type = mul.GetReturnType();
 	} else if ((ae.Function().GetName() == "sum" || ae.Function().GetName() == "avg") && ae.GetChildren().size() == 1) {
 		if (!weight(*ae.GetChildren()[0], projs)) {
-			return false;
+			return Declined(__LINE__);
 		}
 		info.has_value = true;
 		info.prod_type = vt[has_w[0] ? 0 : 1];
 	} else {
-		return false;
+		return Declined(__LINE__);
 	}
 	if (info.has_value) {
 		const idx_t one = has_w[0] ? (has_w[1] ? 2 : 1) : 0;
@@ -2172,7 +3266,7 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 	}
 	auto at = info.agg_type.InternalType();
 	if (at != PhysicalType::INT64 && at != PhysicalType::INT128 && at != PhysicalType::DOUBLE) {
-		return false;
+		return Declined(__LINE__);
 	}
 	if (eager && ea.avg) {
 		const auto ai = ea.avg_input.InternalType();
@@ -2180,7 +3274,7 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		    (info.v_int ? ai != PhysicalType::INT16 && ai != PhysicalType::INT32 && ai != PhysicalType::INT64 &&
 		                      ai != PhysicalType::INT128
 		                : ai != PhysicalType::DOUBLE)) {
-			return false;
+			return Declined(__LINE__);
 		}
 		info.two = true;
 		info.aggs = {2};
@@ -2191,22 +3285,57 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 	} else if (many) {
 		for (idx_t i = 0; i < agg.expressions.size(); i++) {
 			auto &e = agg.expressions[i]->Cast<BoundAggregateExpression>();
-			if (e.IsDistinct() || e.GetFilter() || e.GetOrderBys()) {
-				return false;
+			const bool e_dist = e.IsDistinct() || IsDistinctMarker(e) || IsSumDistinctMarker(e);
+			const bool sum_dist = (e.IsDistinct() && e.Function().GetName() == "sum") || IsSumDistinctMarker(e);
+			if ((e.GetFilter() && (!null_sums || eager)) || e.GetOrderBys() ||
+			    (e_dist && (!null_sums || eager || (e.IsDistinct() && e.Function().GetName() != "count" && !sum_dist) ||
+			                e.GetChildren().size() != 1))) {
+				return Declined(__LINE__);
 			}
-			if (e.Function().GetName() == "count_star" && e.GetChildren().empty()) {
+			EagerAgg eg;
+			if (eager) {
+				eg = EagerCount(e, projs, scan_l, scan_r, true, true);
+				if (!eg.ok || eg.avg || eg.whole >= 0) {
+					return Declined(__LINE__);
+				}
+				if (!eg.arg && !eg.def && !eg.stat) {
+					info.aggs.push_back(0);
+					continue;
+				}
+			}
+			const string fname = !eager   ? e.Function().GetName().GetIdentifierName()
+			                     : eg.stat ? eg.stat_agg->Function().GetName().GetIdentifierName()
+			                               : string(eg.minmax == 1 ? "min" : eg.minmax == 2 ? "max" : eg.sum ? "sum" : "count");
+			const bool star_filter = fname == "count_star" && e.GetChildren().empty() && e.GetFilter();
+			if (fname == "count_star" && e.GetChildren().empty() && !star_filter) {
 				info.aggs.push_back(0);
 				continue;
 			}
-			const bool is_avg = e.Function().GetName() == "avg";
-			const bool is_count = null_sums && e.Function().GetName() == "count";
-			if ((e.Function().GetName() != "sum" && !(null_sums && is_avg) && !is_count) || e.GetChildren().size() != 1) {
-				return false;
+			const bool is_avg = fname == "avg";
+			const bool is_count = null_sums && (fname == "count" || star_filter) && !e_dist;
+			const bool is_min = null_sums && fname == "min";
+			const bool is_max = null_sums && fname == "max";
+			const uint8_t stat = !null_sums || (eager && !eg.stat) || e_dist || e.GetFilter()   ? 0
+			                     : fname == "var_pop"                                           ? 1
+			                     : fname == "var_samp" || fname == "variance"                   ? 2
+			                     : fname == "stddev_pop"                                        ? 3
+			                     : fname == "stddev_samp" || fname == "stddev"                  ? 4
+			                     : fname == "covar_pop"                                         ? 5
+			                     : fname == "covar_samp"                                        ? 6
+			                     : fname == "corr"                                              ? 7
+			                                                                                    : 0;
+			if ((fname != "sum" && !(null_sums && is_avg) && !is_count && !is_min && !is_max && !e_dist && !stat) ||
+			    (!eager && !star_filter && e.GetChildren().size() != (stat >= 5 ? 2u : 1u))) {
+				return Declined(__LINE__);
 			}
 			TesseraSum ts;
 			ManySum ms;
 			bool sum_has_null = false;
-			if (is_count) {
+			bool filter_one = false;
+			if (e_dist && !sum_dist) {
+				ts.kind = TesseraSum::COUNT;
+				ts.sum_type = LogicalType::BIGINT;
+			} else if (is_count) {
 				ts.kind = TesseraSum::COUNT;
 				ts.ones = true;
 				ts.sum_type = LogicalType::BIGINT;
@@ -2216,18 +3345,42 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 					ts.sum_type = LogicalType::HUGEINT;
 				} else if (at.id() == LogicalTypeId::DOUBLE) {
 					ts.sum_type = LogicalType::DOUBLE;
+				} else if (!eager && IsDecimalWeight(at)) {
+					ts.sum_type = LogicalType::DECIMAL(38, DecimalType::GetScale(at));
 				} else {
-					return false;
+					return Declined(__LINE__);
 				}
 				ts.kind = TesseraSum::AVG;
 				ts.avg_input = at;
+			} else if (stat) {
+				ts.kind = TesseraSum::STAT;
+				ts.stat = stat;
+				ts.sum_type = LogicalType::HUGEINT;
+			} else if (eager) {
+				const LogicalType at = eg.arg ? eg.arg->GetReturnType() : eg.def->GetReturnType();
+				ts.sum_type = eg.sum && IsIntegerKey(at)     ? LogicalType::HUGEINT
+				              : eg.sum && IsDecimalWeight(at) ? LogicalType::DECIMAL(38, DecimalType::GetScale(at))
+				                                              : at;
 			} else {
 				ts.sum_type = e.GetReturnType();
 			}
 			const auto rt = ts.sum_type.InternalType();
 			ts.v_int = rt == PhysicalType::INT64 || rt == PhysicalType::INT128;
+			if (sum_dist && !ts.v_int) {
+				return Declined(__LINE__);
+			}
+			if (is_min || is_max) {
+				const auto id = ts.sum_type.id();
+				ts.kind = is_min ? TesseraSum::MIN : TesseraSum::MAX;
+				ts.v_int = id == LogicalTypeId::TINYINT || id == LogicalTypeId::SMALLINT || id == LogicalTypeId::INTEGER ||
+				           id == LogicalTypeId::BIGINT || IsTemporalKey(ts.sum_type) || IsStringKey(ts.sum_type) ||
+				           IsDecimalWeight(ts.sum_type);
+				has_minmax = true;
+			}
+			ts.text = (is_min || is_max) && IsStringKey(ts.sum_type);
+			const bool temporal = (is_min || is_max) && (IsTemporalKey(ts.sum_type) || ts.text || IsDecimalWeight(ts.sum_type));
 			if (!ts.v_int && ts.sum_type.id() != LogicalTypeId::DOUBLE) {
-				return false;
+				return Declined(__LINE__);
 			}
 			auto is_mul = [&](Expression &x, vector<Layer> &layers, vector<Layer> &under) -> BoundFunctionExpression * {
 				Expression *d = Defined(x, layers, under);
@@ -2245,21 +3398,35 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 				idx_t c;
 				ColumnBinding b;
 				shared_ptr<Expression> cast;
+				bool computed = false;
 				if (voff != 0 || !ve || !SideOf(*ve, gl, gr, side_of, c, b)) {
 					cast = CastWeight(x, layers, scan_l, scan_r, gl, gr, side_of, b);
 					if (!cast) {
-						return -1;
+						cast = ComputedGroup(context, x, layers, scan_l, scan_r, gl, gr, side_of);
+						if (!cast) {
+							return -1;
+						}
+						computed = true;
 					}
 				}
 				const LogicalType t = cast ? cast->GetReturnType() : ve->GetReturnType();
-				if (!NoNulls(context, side_of == 0 ? gl : gr, InputColumn(side_of == 0 ? gl : gr, b))) {
+				if ((outer && side_of != kept_side) ||
+				    (computed ? !NeverNull(context, *cast, side_of == 0 ? gl : gr)
+				              : !NoNulls(context, side_of == 0 ? gl : gr, InputColumn(side_of == 0 ? gl : gr, b)))) {
 					if (!null_sums) {
 						return -1;
 					}
 					sum_has_null = true;
 				}
-				if (!ts.ones &&
-				    (ts.v_int ? !IsIntegerKey(t) : !(t.id() == LogicalTypeId::DOUBLE || t.id() == LogicalTypeId::FLOAT || IsIntegerKey(t)))) {
+				const bool fl = t.id() == LogicalTypeId::DOUBLE || t.id() == LogicalTypeId::FLOAT;
+				const bool dist_raw = e_dist && !sum_dist && (IsTemporalKey(t) || IsStringKey(t) || IsDecimalWeight(t) || fl);
+				const bool dec_factor = (ts.kind == TesseraSum::SUM || ts.kind == TesseraSum::AVG) &&
+				                        ts.sum_type.id() == LogicalTypeId::DECIMAL && IsDecimalWeight(t);
+				if (!dist_raw &&
+				    (temporal ? (cast && !computed) || t != ts.sum_type
+				              : !ts.ones && (ts.v_int ? !IsIntegerKey(t) && !dec_factor
+				                                      : !(t.id() == LogicalTypeId::DOUBLE || t.id() == LogicalTypeId::FLOAT ||
+				                                          IsIntegerKey(t))))) {
 					return -1;
 				}
 				const int slot = side_of == sx ? 0 : 1;
@@ -2285,26 +3452,226 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 			};
 			std::function<bool(Expression &, vector<Layer> &)> collect = [&](Expression &x, vector<Layer> &layers) -> bool {
 				if (chain(x, layers) >= 0) {
-					return true;
+					if (!ts.v_int || ts.ones || (ms.factors[0].size() <= 1 && ms.factors[1].size() <= 1)) {
+						return true;
+					}
+					ms.factors[0].clear();
+					ms.factors[1].clear();
+					return factor(x, layers) >= 0;
 				}
 				ms.factors[0].clear();
 				ms.factors[1].clear();
 				vector<Layer> under;
 				auto *mul = is_mul(x, layers, under);
 				if (!mul) {
-					return false;
+					return Declined(__LINE__);
 				}
 				const int a = chain(*mul->GetChildren()[0], under), b = a < 0 ? -1 : chain(*mul->GetChildren()[1], under);
-				return a >= 0 && b >= 0 && a != b;
+				if (a >= 0 && b >= 0 && a != b) {
+					return true;
+				}
+				ms.factors[0].clear();
+				ms.factors[1].clear();
+				return factor(x, layers) >= 0;
 			};
-			vector<Layer> top;
-			Expression *def = Defined(*e.GetChildren()[0], projs, top);
-			ts.prod_type = ts.ones ? LogicalType::BIGINT : def->GetReturnType();
-			if (!collect(*e.GetChildren()[0], projs) || ms.factors[0].size() + ms.factors[1].size() == 0 ||
-			    (ts.v_int && !ts.ones && (ms.factors[0].size() > 1 || ms.factors[1].size() > 1))) {
-				return false;
+			if (stat) {
+				const auto &args = eager ? eg.stat_agg->GetChildren() : e.GetChildren();
+				int slot[2] = {-1, -1};
+				for (idx_t a = 0; a < args.size(); a++) {
+					vector<Layer> top;
+					Expression *d = Defined(*args[a], eager ? eg.below : projs, top);
+					if (!eager && top.empty() && d->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+						const auto &cb = d->Cast<BoundColumnRefExpression>().Binding();
+						for (auto *s : {&scan_l, &scan_r}) {
+							if (!s->layers.empty() && cb.table_index == s->layers[0].index) {
+								vector<Layer> below;
+								d = Defined(*d, s->layers, below);
+								top = std::move(below);
+								break;
+							}
+						}
+					}
+					if (!BoundCastExpression::IsCast(*d) || d->GetReturnType().id() != LogicalTypeId::DOUBLE ||
+					    BoundCastExpression::IsTryCast(d->Cast<BoundFunctionExpression>())) {
+						return Declined(__LINE__);
+					}
+					auto &in = const_cast<Expression &>(BoundCastExpression::Child(d->Cast<BoundFunctionExpression>()));
+					const auto it = in.GetReturnType().id();
+					if (it != LogicalTypeId::TINYINT && it != LogicalTypeId::SMALLINT && it != LogicalTypeId::INTEGER &&
+					    it != LogicalTypeId::UTINYINT && it != LogicalTypeId::USMALLINT) {
+						return Declined(__LINE__);
+					}
+					slot[a] = factor(in, top);
+					if (slot[a] < 0) {
+						return Declined(__LINE__);
+					}
+				}
+				if (stat >= 5 && slot[0] == slot[1]) {
+					return Declined(__LINE__);
+				}
+				const SumFactor fx = ms.factors[slot[0]][0];
+				const SumFactor fy = stat >= 5 ? ms.factors[slot[1]][0] : SumFactor();
+				ts.prod_type = LogicalType::BIGINT;
+				ts.factors[0] = ms.factors[0].size();
+				ts.factors[1] = ms.factors[1].size();
+				info.sum_nulls = info.sum_nulls || sum_has_null;
+				const idx_t main = info.sums.size();
+				info.aggs.push_back((uint8_t)(3 + main));
+				info.sums.push_back(std::move(ts));
+				many_sums.push_back(std::move(ms));
+				auto part = [&](int sl, const SumFactor &f, bool square) {
+					TesseraSum h;
+					h.kind = TesseraSum::HIDDEN;
+					h.v_int = true;
+					h.sum_type = LogicalType::HUGEINT;
+					h.prod_type = LogicalType::BIGINT;
+					h.square = square;
+					h.null_or = (int64_t)main;
+					h.factors[sl] = 1;
+					ManySum hm;
+					hm.factors[sl].push_back(f);
+					info.sums.push_back(std::move(h));
+					many_sums.push_back(std::move(hm));
+					return info.sums.size() - 1;
+				};
+				if (stat <= 4) {
+					info.sums[main].st[0] = main;
+					info.sums[main].st[1] = part(slot[0], fx, true);
+				} else {
+					info.sums[main].st[0] = part(slot[0], fx, false);
+					info.sums[main].st[1] = part(slot[0], fx, true);
+					info.sums[main].st[2] = part(slot[1], fy, false);
+					info.sums[main].st[3] = part(slot[1], fy, true);
+				}
+				TesseraSum h;
+				h.kind = TesseraSum::HIDDEN;
+				h.v_int = true;
+				h.sum_type = h.prod_type = LogicalType::BIGINT;
+				h.null_like = (int64_t)main;
+				info.sums[main].div = info.sums.size();
+				info.sums.push_back(std::move(h));
+				many_sums.push_back(ManySum());
+				has_stat = true;
+				continue;
 			}
-			if (ts.ones && ms.factors[0].size() + ms.factors[1].size() > 1) {
+			if (eager) {
+				int side_of;
+				idx_t c;
+				ColumnBinding b;
+				shared_ptr<Expression> comp;
+				if (!eg.arg) {
+					comp = ComputedGroup(context, *eg.def, eg.below, scan_l, scan_r, gl, gr, side_of);
+					if (!comp || (outer && side_of != kept_side)) {
+						return Declined(__LINE__);
+					}
+				} else if (!SideOf(*eg.arg, gl, gr, side_of, c, b)) {
+					return Declined(__LINE__);
+				}
+				const LogicalType t = comp ? comp->GetReturnType() : eg.arg->GetReturnType();
+				const bool dec = ts.kind == TesseraSum::SUM && ts.sum_type.id() == LogicalTypeId::DECIMAL && IsDecimalWeight(t) &&
+				                 DecimalType::GetScale(t) == DecimalType::GetScale(ts.sum_type);
+				if (!ts.ones && !(temporal && t == ts.sum_type) &&
+				    (ts.v_int ? !IsIntegerKey(t) && !dec : t.id() != LogicalTypeId::DOUBLE)) {
+					return Declined(__LINE__);
+				}
+				sum_has_null = comp ? !NeverNull(context, *comp, side_of == 0 ? gl : gr)
+				                    : !NoNulls(context, side_of == 0 ? gl : gr, InputColumn(side_of == 0 ? gl : gr, b));
+				ts.prod_type = ts.ones ? LogicalType::BIGINT : t;
+				ms.factors[side_of == sx ? 0 : 1].push_back({b, comp, t});
+			} else {
+				vector<Layer> top;
+				Expression *def = star_filter ? nullptr : Defined(*e.GetChildren()[0], projs, top);
+				ts.prod_type = ts.ones ? LogicalType::BIGINT : def->GetReturnType();
+				BoundFunctionExpression *addsub = nullptr;
+				if (null_sums && !ts.ones && !e_dist && def->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+					auto &df = def->Cast<BoundFunctionExpression>();
+					const auto &dn = df.Function().GetName();
+					if ((dn == "+" || dn == "-") && df.GetChildren().size() == 2) {
+						addsub = &df;
+					}
+				}
+				if (addsub && temporal) {
+					return Declined(__LINE__);
+				}
+				if (addsub) {
+					auto term = [&](Expression &x) {
+						return factor(ts.v_int ? *WithoutIntegerWidening(&x) : x, top);
+					};
+					const int a = term(*addsub->GetChildren()[0]), b = a < 0 ? -1 : term(*addsub->GetChildren()[1]);
+					if (a < 0 || b < 0 || a == b) {
+						ms.factors[0].clear();
+						ms.factors[1].clear();
+						addsub = nullptr;
+					} else {
+						const auto double_type = [](const LogicalType &t) { return t.id() == LogicalTypeId::DOUBLE; };
+						if (ts.v_int ? !IsIntegerKey(ts.prod_type)
+						             : !double_type(ts.prod_type) || !double_type(ms.factors[0][0].type) ||
+						                   !double_type(ms.factors[1][0].type)) {
+							return Declined(__LINE__);
+						}
+						ts.combine = addsub->Function().GetName() == "+" ? 1 : a == 0 ? 2 : 3;
+						has_combine = true;
+					}
+				}
+				if (!addsub && !star_filter && !collect(*e.GetChildren()[0], projs)) {
+					return Declined(__LINE__);
+				}
+				if (e.GetFilter()) {
+					int fside;
+					auto pf = addsub || e_dist || temporal ||
+					                  (ts.v_int && !ts.ones && !ms.factors[0].empty() && !ms.factors[1].empty())
+					              ? nullptr
+					              : ComputedGroup(context, *e.GetFilter(), projs, scan_l, scan_r, gl, gr, fside);
+					if (!pf || fside < 0) {
+						return Declined(__LINE__);
+					}
+					auto &fv = ms.factors[fside == sx ? 0 : 1];
+					filter_one = fv.empty();
+					if (fv.empty()) {
+						const LogicalType one_t = ts.v_int || ts.ones ? LogicalType::BIGINT : LogicalType::DOUBLE;
+						auto one = make_uniq<BoundConstantExpression>(Value(1).DefaultCastAs(one_t));
+						auto c = make_uniq<BoundCaseExpression>(pf->Copy(), std::move(one), make_uniq<BoundConstantExpression>(Value(one_t)));
+						fv.push_back({ColumnBinding(), shared_ptr<Expression>(c.release()), one_t});
+					} else {
+						auto &f = fv[0];
+						unique_ptr<Expression> x = f.cast ? f.cast->Copy() : make_uniq<BoundColumnRefExpression>(f.type, f.b);
+						auto c = make_uniq<BoundCaseExpression>(pf->Copy(), std::move(x), make_uniq<BoundConstantExpression>(Value(f.type)));
+						f.cast = shared_ptr<Expression>(c.release());
+					}
+					sum_has_null = true;
+				}
+				if (!addsub && (ms.factors[0].size() + ms.factors[1].size() == 0 ||
+				                (ts.v_int && !ts.ones && (ms.factors[0].size() > 1 || ms.factors[1].size() > 1)) ||
+				                (temporal && ms.factors[0].size() + ms.factors[1].size() != 1))) {
+					return Declined(__LINE__);
+				}
+				if (!addsub && !ts.ones && (ts.kind == TesseraSum::SUM || ts.kind == TesseraSum::AVG) &&
+				    ts.sum_type.id() == LogicalTypeId::DECIMAL) {
+					uint8_t scale = 0;
+					for (idx_t s = 0; s < 2; s++) {
+						for (auto &f : ms.factors[s]) {
+							scale += f.type.id() == LogicalTypeId::DECIMAL ? DecimalType::GetScale(f.type) : 0;
+						}
+					}
+					if (scale != DecimalType::GetScale(ts.sum_type)) {
+						return Declined(__LINE__);
+					}
+				}
+				if (e_dist) {
+					if (ms.factors[0].size() + ms.factors[1].size() != 1) {
+						return Declined(__LINE__);
+					}
+					ts.distinct = ms.factors[0].empty() ? 2 : 1;
+					const auto &df = ms.factors[ts.distinct - 1][0];
+					ts.text = IsStringKey(df.type);
+					ts.fbits = df.type.id() == LogicalTypeId::DOUBLE || df.type.id() == LogicalTypeId::FLOAT;
+					if (sum_dist) {
+						ts.distinct |= 4;
+					}
+					has_distinct = true;
+				}
+			}
+			if (ts.ones && ms.factors[0].size() + ms.factors[1].size() - (filter_one ? 1 : 0) > 1) {
 				bool exact = false;
 				for (idx_t s = 0; s < 2; s++) {
 					for (auto &f : ms.factors[s]) {
@@ -2319,10 +3686,10 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 					                    oa.GetChildren()[0]->Equals(*e.GetChildren()[0]));
 				}
 				if (exact && !summed) {
-					return false;
+					return Declined(__LINE__);
 				}
 			}
-			int_sum_filtered = int_sum_filtered || (ts.v_int && !ts.ones && !info.filters.empty());
+			int_sum_filtered = int_sum_filtered || (ts.v_int && !ts.ones && !ts.distinct && !info.filters.empty());
 			if (is_count && !sum_has_null) {
 				info.aggs.push_back(0);
 				continue;
@@ -2344,16 +3711,75 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 				many_sums.push_back(ManySum());
 			}
 		}
-		if (null_sums && !info.sum_nulls) {
-			return false;
+		if (null_sums && !info.sum_nulls && !has_minmax && !has_combine && !has_distinct && !has_stat && !outer &&
+		    info.row_ops.empty()) {
+			return Declined(__LINE__);
 		}
-		if (info.sum_nulls && info.sums.size() > 64) {
-			return false;
+		if ((outer || !info.row_ops.empty()) && info.sums.empty()) {
+			TesseraSum h;
+			h.kind = TesseraSum::HIDDEN;
+			h.v_int = true;
+			h.ones = true;
+			h.sum_type = h.prod_type = LogicalType::BIGINT;
+			info.sums.push_back(std::move(h));
+			many_sums.push_back(ManySum());
+		}
+		if (outer) {
+			info.outer = true;
+			vector<double> ov(info.sums.size(), 1.0);
+			vector<int64_t> oiv(info.sums.size(), 1);
+			bool given = false;
+			for (idx_t m = 0; m < info.sums.size() && m < 64; m++) {
+				auto &ts = info.sums[m];
+				bool valued = ts.factors[1] > 0;
+				double d = 1.0;
+				int64_t iv = 1;
+				for (auto &f : many_sums[m].factors[1]) {
+					Value v;
+					if (!valued || !f.cast) {
+						valued = false;
+						break;
+					}
+					if (!OnNulls(context, *f.cast, v)) {
+						return Declined(__LINE__);
+					}
+					if (v.IsNull()) {
+						valued = false;
+						break;
+					}
+					if (!ts.ones && ts.v_int && f.type.id() == LogicalTypeId::DECIMAL) {
+						return Declined(__LINE__);
+					}
+					if (!ts.ones && ts.v_int) {
+						iv = v.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+					} else if (!ts.ones) {
+						d *= v.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+					}
+				}
+				if (valued && (ts.distinct || ts.text || IsTemporalKey(ts.sum_type) || IsDecimalWeight(ts.sum_type))) {
+					return Declined(__LINE__);
+				}
+				if (valued) {
+					ov[m] = d;
+					oiv[m] = ts.square ? iv * iv : iv;
+					given = true;
+				} else if (ts.factors[1] > 0 || (ts.null_like >= 0 && (info.outer_null >> ts.null_like & 1)) ||
+				           (ts.null_or >= 0 && (info.outer_null >> ts.null_or & 1))) {
+					info.outer_null |= 1ull << m;
+				}
+			}
+			if (given) {
+				info.outer_v = std::move(ov);
+				info.outer_iv = std::move(oiv);
+			}
+		}
+		if ((info.sum_nulls || outer || has_distinct) && info.sums.size() > 64) {
+			return Declined(__LINE__);
 		}
 		info.count_first = info.aggs[0] == 0;
 	} else if (info.two) {
 		if (!info.has_value || info.distinct_keys) {
-			return false;
+			return Declined(__LINE__);
 		}
 		idx_t ci = DConstants::INVALID_INDEX;
 		for (idx_t i = 0; i < agg.expressions.size(); i++) {
@@ -2366,13 +3792,13 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		if (ci == DConstants::INVALID_INDEX) {
 			;
 		} else if (ce.GetFilter() || ce.GetOrderBys() || (!eager && ce.GetReturnType().id() != LogicalTypeId::BIGINT)) {
-			return false;
+			return Declined(__LINE__);
 		} else if (eager) {
 			int s;
 			idx_t c;
 			ColumnBinding b;
 			if (ea_count.arg && (!SideOf(*ea_count.arg, gl, gr, s, c, b) || !NoNulls(context, s == 0 ? gl : gr, c))) {
-				return false;
+				return Declined(__LINE__);
 			}
 		} else if (cn == "count_star" && ce.GetChildren().empty() && !ce.IsDistinct()) {
 			;
@@ -2384,23 +3810,23 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 			idx_t c;
 			ColumnBinding b;
 			if (!ve || !SideOf(*ve, gl, gr, s, c, b)) {
-				return false;
+				return Declined(__LINE__);
 			}
 			if (ce.IsDistinct() || IsDistinctMarker(ce)) {
 				if (info.nk != 1 || kxe[0] || kye[0] || !(b == kx[0] || b == ky[0])) {
-					return false;
+					return Declined(__LINE__);
 				}
 				info.distinct_keys = true;
 			} else if (!NoNulls(context, s == 0 ? gl : gr, c)) {
-				return false;
+				return Declined(__LINE__);
 			}
 		} else {
-			return false;
+			return Declined(__LINE__);
 		}
 		info.agg2_type = info.agg_type;
 		if (navg) {
 			if (info.distinct_keys) {
-				return false;
+				return Declined(__LINE__);
 			}
 			for (idx_t i = 0; i < agg.expressions.size(); i++) {
 				info.aggs.push_back(agg_is(i, "sum") ? 1 : agg_is(i, "avg") ? 2 : 0);
@@ -2419,7 +3845,7 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 			if (info.v_int ? ai != PhysicalType::INT16 && ai != PhysicalType::INT32 && ai != PhysicalType::INT64 &&
 			                     ai != PhysicalType::INT128
 			               : ai != PhysicalType::DOUBLE) {
-				return false;
+				return Declined(__LINE__);
 			}
 			info.count_first = info.aggs[0] == 0;
 		}
@@ -2429,13 +3855,13 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		vector<ColumnBinding> gb;
 		for (auto &g : groups) {
 			if (g.expr) {
-				return false;
+				return Declined(__LINE__);
 			}
 			gb.push_back(g.b);
 		}
 		if (info.has_value || info.eager || info.distinct_keys || info.nk != 1 || groups.size() != 2 || !gl.get || !gr.get ||
 		    !DistinctGroups(*dist, projs, dist_below, scan_l, scan_r, gb, {kx[0], ky[0]})) {
-			return false;
+			return Declined(__LINE__);
 		}
 		info.distinct_keys = true;
 	}
@@ -2443,19 +3869,19 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 	for (idx_t g = 0; g < groups.size(); g++) {
 		auto &col = (info.out_groups[g].first == 0 ? info.xcols : info.ycols)[info.out_groups[g].second];
 		if (!groups[g].expr && !NoNulls(context, groups[g].side == 0 ? gl : gr, groups[g].base)) {
-			if ((col.compress && !groups[g].text) || col.off != 0) {
-				return false;
-			}
+			col.nullable = true;
+		}
+		if (outer && info.out_groups[g].first == 1) {
 			col.nullable = true;
 		}
 		nullable = nullable || col.nullable || groups[g].text;
 	}
 	if (int_sum_filtered && info.ManyPairOp() == 0) {
-		return false;
+		return Declined(__LINE__);
 	}
 	for (idx_t s = 0; s < 2 && info.has_value; s++) {
-		if (has_w[s] && !NoNulls(context, s == 0 ? gx : gy, InputColumn(s == 0 ? gx : gy, vb[s]))) {
-			return false;
+		if (has_w[s] && !vcomp[s] && !NoNulls(context, s == 0 ? gx : gy, InputColumn(s == 0 ? gx : gy, vb[s]))) {
+			return Declined(__LINE__);
 		}
 	}
 	double expansion = -1;
@@ -2468,29 +3894,35 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		}
 	}
 	bool measured = false;
-	if (expansion < 0 && !scan_l.filter && !scan_r.filter && ExpansionLimit(context, true) > 0) {
+	if ((expansion < 0 || expansion < ExpansionLimit(context, true)) && !scan_l.filter && !scan_r.filter &&
+	    scan_l.pushed.empty() && scan_r.pushed.empty() &&
+	    ExpansionLimit(context, true) > 0) {
 		bool plain = true;
 		for (idx_t c = 0; c < info.nk; c++) {
 			plain = plain && !kxe[c] && !kye[c];
 		}
 		vector<ColumnBinding> skx, sky;
 		LogicalGet *sgx = plain ? ScanOfInput(gx, kx, skx) : nullptr, *sgy = plain ? ScanOfInput(gy, ky, sky) : nullptr;
+		double share_x = 1, share_y = 1;
+		if (plain && expansion >= 0) {
+			sgx = sgx ? sgx : ScanUnderJoins(context, gx, kx, skx, share_x);
+			sgy = sgy ? sgy : ScanUnderJoins(context, gy, ky, sky, share_y);
+		}
 		if (sgx && sgy) {
-			double m = -1;
-			try {
-				m = MeasuredExpansion(context, *sgx, skx, *sgy, sky);
-			} catch (InterruptException &) {
-				throw;
-			} catch (std::exception &e) {
-				m = -1;
+			double m = TryMeasuredExpansion(context, *sgx, skx, *sgy, sky);
+			if (m > 0 && (share_x < 1 || share_y < 1)) {
+				const double nx = TableRows(context, *sgx), ny = TableRows(context, *sgy);
+				const double kept = share_x * nx + share_y * ny;
+				m = kept > 0 ? m * share_x * share_y * (nx + ny) / kept : 0;
 				if (getenv("TESSERA_VERBOSE")) {
-					fprintf(stderr, "tessera: the rule could not read the inputs: %s\n", e.what());
+					fprintf(stderr, "tessera: the inputs keep %.3g and %.3g of their scans' rows (estimate): %.3g\n", share_x,
+					        share_y, m);
 				}
 			}
 			if (m >= 0) {
 				measured = true;
 				if (!MeasuredExpands(context, m)) {
-					return false;
+					return Declined(__LINE__);
 				}
 			}
 		}
@@ -2503,11 +3935,11 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 			            (double)(join.children[0]->estimated_cardinality + join.children[1]->estimated_cardinality);
 		}
 		if (!JoinExpands(context, expansion, true)) {
-			return false;
+			return Declined(__LINE__);
 		}
 	}
-	info.general_cross = info.nk > 1 || info.xcols.size() > 1 || info.ycols.size() > 1 || !info.filters.empty() || info.two ||
-	                     nullable || !info.sums.empty();
+	info.general_cross = hidden > 0 || info.nk > 1 || info.xcols.size() > 1 || info.ycols.size() > 1 || !info.filters.empty() ||
+	                     info.two || nullable || !info.sums.empty();
 	{
 		vector<ColumnBinding> xb, yb;
 		bool computed = false;
@@ -2520,8 +3952,8 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		};
 		bool sym = !many && info.general_cross && !computed && gx.get && gy.get && gx.get->GetTable() &&
 		           gx.get->GetTable().get() == gy.get->GetTable().get() &&
-		           SameTableFilters(*gx.get, *gy.get) && !scan_l.filter &&
-		           !scan_r.filter && !gx.get->extra_info.sample_options && !gy.get->extra_info.sample_options && !eager &&
+		           SameTableFilters(*gx.get, *gy.get) && !scan_l.filter && !scan_r.filter && scan_l.pushed.empty() &&
+		           scan_r.pushed.empty() && !gx.get->extra_info.sample_options && !gy.get->extra_info.sample_options && !eager &&
 		           xb.size() == yb.size() &&
 		           !vcast[0] && !vcast[1] &&
 		           (!info.has_value || (has_w[0] && has_w[1] && same(vb[0], vb[1])));
@@ -2533,8 +3965,6 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		}
 		info.symmetric = sym;
 	}
-	info.x_type = agg.groups[0]->GetReturnType();
-	info.y_type = info.out_groups.size() > 1 ? agg.groups[1]->GetReturnType() : info.x_type;
 	info.x_str = info.xcols[0].str;
 	info.y_str = info.ycols[0].str;
 	info.x_off[0] = info.xcols[0].off;
@@ -2589,20 +4019,49 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 			}
 		}
 		for (idx_t m = 0; m < many_sums.size(); m++) {
-			const LogicalType u = info.sums[m].v_int ? LogicalType::BIGINT : LogicalType::DOUBLE;
+			const auto &sm = info.sums[m];
+			LogicalType u = sm.v_int ? LogicalType::BIGINT : LogicalType::DOUBLE;
+			if (sm.distinct) {
+				const auto &df = many_sums[m].factors[(sm.distinct & 3) - 1];
+				if (df.size() == 1 && (IsTemporalKey(df[0].type) || IsStringKey(df[0].type) || IsDecimalWeight(df[0].type))) {
+					u = df[0].type;
+				} else if (sm.fbits) {
+					u = LogicalType::DOUBLE;
+				}
+			} else if (IsTemporalKey(sm.sum_type) || sm.text ||
+			           ((sm.kind == TesseraSum::MIN || sm.kind == TesseraSum::MAX) && IsDecimalWeight(sm.sum_type))) {
+				u = sm.sum_type;
+			}
 			for (idx_t s = 0; s < 2; s++) {
 				for (auto &f : many_sums[m].factors[s]) {
+					const LogicalType fu = (sm.kind == TesseraSum::SUM || sm.kind == TesseraSum::AVG) && !sm.ones && !sm.distinct && sm.v_int &&
+					                               sm.sum_type.id() == LogicalTypeId::DECIMAL && IsDecimalWeight(f.type)
+					                           ? f.type
+					                           : u;
 					if (s != side) {
-						e.push_back(null_of(u));
+						e.push_back(null_of(fu));
 					} else if (info.sums[m].ones) {
 						auto isn = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
 						isn->GetChildrenMutable().push_back(f.cast ? f.cast->Copy() : colref(f.type, f.b));
 						e.push_back(BoundCastExpression::AddCastToType(context, std::move(isn), u));
 					} else {
-						e.push_back(BoundCastExpression::AddCastToType(context, f.cast ? f.cast->Copy() : colref(f.type, f.b), u));
+						e.push_back(BoundCastExpression::AddCastToType(context, f.cast ? f.cast->Copy() : colref(f.type, f.b), fu));
 					}
 				}
 			}
+		}
+		for (idx_t c = 0; c < info.row_ops.size(); c++) {
+			auto v = BoundCastExpression::AddCastToType(
+			    context, row_e[c][side] ? row_e[c][side]->Copy() : colref(row_t[c][side], row_b[c][side]),
+			    IsTemporalKey(row_t[c][0]) ? row_t[c][0] : info.row_doubles[c] ? LogicalType::DOUBLE : LogicalType::BIGINT);
+			if (row_distinct[c]) {
+				auto co = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_COALESCE, LogicalType::BIGINT);
+				co->GetChildrenMutable().push_back(std::move(v));
+				co->GetChildrenMutable().push_back(
+				    make_uniq<BoundConstantExpression>(Value::BIGINT(NumericLimits<int64_t>::Minimum())));
+				v = std::move(co);
+			}
+			e.push_back(std::move(v));
 		}
 		auto proj = make_uniq<LogicalProjection>(binder.GenerateTableIndex(), std::move(e));
 		proj->children.push_back(std::move(get));
@@ -2611,8 +4070,9 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 	auto join_owned = std::move(*slot);
 	auto agg_owned = unique_ptr_cast<LogicalOperator, LogicalAggregate>(std::move(plan));
 	agg_owned->children.clear();
-	auto first = gx.get ? TakeScan(join_owned->children[sx]) : TakeBelow(join_owned->children[sx], (sx == 0 ? scan_l : scan_r).depth);
-	auto second = gy.get ? TakeScan(join_owned->children[1 - sx])
+	auto first = gx.get ? TakeScan(join_owned->children[sx], sx == 0 ? &scan_l : &scan_r)
+	                    : TakeBelow(join_owned->children[sx], (sx == 0 ? scan_l : scan_r).depth);
+	auto second = gy.get ? TakeScan(join_owned->children[1 - sx], sx == 0 ? &scan_r : &scan_l)
 	                     : TakeBelow(join_owned->children[1 - sx], (sx == 0 ? scan_r : scan_l).depth);
 	unique_ptr<LogicalOperator> all;
 	if (info.symmetric) {
@@ -2623,16 +4083,22 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		for (auto &ts : info.sums) {
 			factors += ts.factors[0] + ts.factors[1];
 		}
-		const idx_t ncols = 1 + info.nk + groups.size() + (info.has_value ? 2 : 0) + factors;
+		const idx_t ncols = 1 + info.nk + groups.size() + (info.has_value ? 2 : 0) + factors + info.row_ops.size();
 		all = make_uniq<LogicalSetOperation>(binder.GenerateTableIndex(), ncols, side_rows(std::move(first), 0),
 		                                     side_rows(std::move(second), 1), LogicalOperatorType::LOGICAL_UNION, true);
 	}
 	all->ResolveOperatorTypes();
+	for (idx_t h = 0; h < hidden; h++) {
+		info.out_groups.pop_back();
+	}
 	if (info.eager) {
 		if (!info.aggs.empty()) {
 			for (idx_t i = 0; i < info.aggs.size(); i++) {
 				agg_owned->expressions[i] = make_uniq<BoundConstantExpression>(
-				    Value(info.aggs[i] == 0 ? LogicalType::BIGINT : info.aggs[i] == 1 ? info.agg2_type : LogicalType::DOUBLE));
+				    Value(info.aggs[i] == 0   ? LogicalType::BIGINT
+				          : info.aggs[i] == 1 ? info.agg2_type
+				          : info.aggs[i] == 2 ? LogicalType::DOUBLE
+				                              : SumOutType(info.sums[info.aggs[i] - 3])));
 			}
 		} else if (info.two) {
 			agg_owned->expressions[info.count_first ? 0 : 1] = make_uniq<BoundConstantExpression>(Value(info.agg_type));
@@ -2641,7 +4107,7 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 			agg_owned->expressions[0] = make_uniq<BoundConstantExpression>(Value(info.agg_type));
 		}
 	}
-	const bool prune = (!info.two || info.count_first) && info.sums.empty();
+	const bool prune = (!info.two || info.count_first) && info.sums.empty() && !agg.groups.empty();
 	info.min_value = prune ? push.min_value : 0;
 	info.topk = prune && info.filters.empty() ? push.topk : -1;
 	if (push.group_topk > 0 && !info.two && info.aggs.empty() && info.filters.empty()) {
@@ -2829,7 +4295,6 @@ static unique_ptr<LogicalOperator> TesseraSimBind(ClientContext &context, TableF
 	if (!info.x_str && !IsOrderedKey(xt)) {
 		throw BinderException("tessera_sim: x must be an integer or VARCHAR column");
 	}
-	info.x_type = xt;
 	info.k_bind = cb[0];
 	info.x_bind = cb[1];
 	if (!vc.empty()) {
@@ -2838,7 +4303,6 @@ static unique_ptr<LogicalOperator> TesseraSimBind(ClientContext &context, TableF
 			throw BinderException("tessera_sim: v must be an integer, FLOAT or DOUBLE column");
 		}
 		info.has_value = true;
-		info.v_type = vt;
 		info.v_bind = cb[2];
 	}
 	info.col0_smaller = true;
@@ -2879,7 +4343,8 @@ static void FinishEagerCounts(ClientContext &context, LogicalOperator &op, colum
 				carried[ColumnBinding(t.agg_op->aggregate_index, ProjectionIndex(i))] =
 				    !t.info.aggs.empty() ? (t.info.aggs[i] == 0   ? LogicalType::BIGINT
 				                            : t.info.aggs[i] == 1 ? t.info.agg2_type
-				                                                  : LogicalType::DOUBLE)
+				                            : t.info.aggs[i] == 2 ? LogicalType::DOUBLE
+				                                                  : SumOutType(t.info.sums[t.info.aggs[i] - 3]))
 				    : count              ? t.info.agg_type
 				                         : t.info.agg2_type;
 			}
@@ -2932,7 +4397,7 @@ struct DistinctMarker : public FunctionData {
 };
 
 [[noreturn]] static void MarkerRan() {
-	throw InternalException("tessera: a COUNT(DISTINCT) marker reached execution");
+	throw InternalException("tessera: a COUNT(DISTINCT) or SUM(DISTINCT) marker reached execution");
 }
 static idx_t MarkerSize(AggregateStateInput &) {
 	return sizeof(int64_t);
@@ -2952,9 +4417,77 @@ static void MarkerFinalize(Vector &, AggregateFinalizeInputData &, Vector &, idx
 static bool IsDistinctMarker(const BoundAggregateExpression &a) {
 	return a.Function().GetName() == "tessera_count_distinct" && a.BindInfo();
 }
+static bool IsSumDistinctMarker(const BoundAggregateExpression &a) {
+	return a.Function().GetName() == "tessera_sum_distinct" && a.BindInfo();
+}
 
-static bool ExpandingJoinBelow(ClientContext &context, LogicalOperator &op) {
+struct JoinBelow {
+	LogicalGet *gets[2] = {nullptr, nullptr};
+	idx_t key[2] = {DConstants::INVALID_INDEX, DConstants::INVALID_INDEX};
+	vector<Layer> layers;
+};
+
+static bool SideBelow(Expression &e, const vector<Layer> &layers, LogicalGet &gl, LogicalGet &gr, int &side, idx_t &base,
+                      ColumnBinding &b) {
+	Expression *cur = &e;
+	for (idx_t hop = 0; hop <= layers.size(); hop++) {
+		if (SideOf(*cur, gl, gr, side, base, b)) {
+			return true;
+		}
+		if (cur->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return false;
+		}
+		auto &cb = cur->Cast<BoundColumnRefExpression>().Binding();
+		Expression *next = nullptr;
+		for (auto &l : layers) {
+			if (cb.table_index == l.index && cb.column_index < l.exprs->size()) {
+				next = (*l.exprs)[cb.column_index].get();
+				break;
+			}
+		}
+		if (!next) {
+			return false;
+		}
+		cur = next;
+	}
+	return false;
+}
+static bool OneSideBelow(Expression &e, const vector<Layer> &layers, LogicalGet &gl, LogicalGet &gr, int &side,
+                         idx_t depth = 0) {
+	int s;
+	idx_t base;
+	ColumnBinding b;
+	if (SideOf(e, gl, gr, s, base, b)) {
+		if (side >= 0 && s != side) {
+			return false;
+		}
+		side = s;
+		return true;
+	}
+	const auto cls = e.GetExpressionClass();
+	if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &cb = e.Cast<BoundColumnRefExpression>().Binding();
+		for (auto &l : layers) {
+			if (depth < layers.size() && cb.table_index == l.index && cb.column_index < l.exprs->size()) {
+				return OneSideBelow(*(*l.exprs)[cb.column_index], layers, gl, gr, side, depth + 1);
+			}
+		}
+		return false;
+	}
+	if (cls == ExpressionClass::BOUND_AGGREGATE || cls == ExpressionClass::BOUND_WINDOW ||
+	    cls == ExpressionClass::BOUND_SUBQUERY || e.IsVolatile()) {
+		return false;
+	}
+	bool ok = true;
+	ExpressionIterator::EnumerateChildren(e, [&](Expression &c) {
+		ok = ok && OneSideBelow(c, layers, gl, gr, side, depth);
+	});
+	return ok;
+}
+
+static bool ExpandingJoinBelow(ClientContext &context, LogicalOperator &op, JoinBelow &jb, int depth = 0) {
 	vector<Expression *> conds;
+	vector<Layer> layers;
 	LogicalOperator *cur = &op;
 	while ((cur->type == LogicalOperatorType::LOGICAL_PROJECTION || cur->type == LogicalOperatorType::LOGICAL_FILTER) &&
 	       cur->children.size() == 1) {
@@ -2962,6 +4495,8 @@ static bool ExpandingJoinBelow(ClientContext &context, LogicalOperator &op) {
 			for (auto &e : cur->expressions) {
 				conds.push_back(e.get());
 			}
+		} else {
+			layers.push_back(LayerOf(cur->Cast<LogicalProjection>()));
 		}
 		cur = cur->children[0].get();
 	}
@@ -2969,14 +4504,42 @@ static bool ExpandingJoinBelow(ClientContext &context, LogicalOperator &op) {
 	    cur->children.size() != 2) {
 		return false;
 	}
+	if (cur->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+		const JoinType jt = cur->Cast<LogicalComparisonJoin>().join_type;
+		if (jt != JoinType::INNER && jt != JoinType::LEFT && jt != JoinType::RIGHT) {
+			return false;
+		}
+	}
+	auto below = [](LogicalOperator *c) {
+		while ((c->type == LogicalOperatorType::LOGICAL_PROJECTION || c->type == LogicalOperatorType::LOGICAL_FILTER) &&
+		       c->children.size() == 1) {
+			c = c->children[0].get();
+		}
+		return c;
+	};
+	auto table = [](LogicalOperator *c) {
+		return c->type == LogicalOperatorType::LOGICAL_GET && c->Cast<LogicalGet>().GetTable();
+	};
 	LogicalGet *gets[2];
 	for (idx_t s = 0; s < 2; s++) {
 		LogicalOperator *c = cur->children[s].get();
 		while ((c->type == LogicalOperatorType::LOGICAL_PROJECTION || c->type == LogicalOperatorType::LOGICAL_FILTER) &&
 		       c->children.size() == 1) {
+			if (c->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+				layers.push_back(LayerOf(c->Cast<LogicalProjection>()));
+			}
 			c = c->children[0].get();
 		}
-		if (c->type != LogicalOperatorType::LOGICAL_GET || !c->Cast<LogicalGet>().GetTable()) {
+		if (!table(c)) {
+			const bool lookup = depth < 4 && cur->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+			                    cur->Cast<LogicalComparisonJoin>().join_type == JoinType::INNER &&
+			                    table(below(cur->children[1 - s].get())) &&
+			                    (c->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+			                     c->type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
+			if (lookup && ExpandingJoinBelow(context, *cur->children[s], jb, depth + 1)) {
+				jb.layers.insert(jb.layers.end(), layers.begin(), layers.end());
+				return true;
+			}
 			return false;
 		}
 		gets[s] = &c->Cast<LogicalGet>();
@@ -2985,11 +4548,20 @@ static bool ExpandingJoinBelow(ClientContext &context, LogicalOperator &op) {
 		int sl, sr;
 		idx_t cl, cr;
 		ColumnBinding bl, br;
-		if (!SideOf(l, *gets[0], *gets[1], sl, cl, bl) || !SideOf(r, *gets[0], *gets[1], sr, cr, br) || sl == sr) {
+		if (!SideBelow(l, layers, *gets[0], *gets[1], sl, cl, bl) || !SideBelow(r, layers, *gets[0], *gets[1], sr, cr, br) ||
+		    sl == sr) {
 			return false;
 		}
 		LogicalGet &ga = sl == 0 ? *gets[0] : *gets[1], &gb = sl == 0 ? *gets[1] : *gets[0];
-		return JoinExpands(context, Expansion(context, ga, cl, &gb, cr), true);
+		jb.gets[0] = gets[0];
+		jb.gets[1] = gets[1];
+		jb.key[sl] = cl;
+		jb.key[sr] = cr;
+		jb.layers = layers;
+		if (JoinExpands(context, Expansion(context, ga, cl, &gb, cr), true)) {
+			return true;
+		}
+		return SkewedJoinExpands(context, ga, {bl}, gb, {br});
 	};
 	if (cur->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		for (auto &c : cur->Cast<LogicalComparisonJoin>().conditions) {
@@ -3016,34 +4588,64 @@ static void MarkDistinct(ClientContext &context, unique_ptr<LogicalOperator> &op
 		return;
 	}
 	auto &agg = op->Cast<LogicalAggregate>();
-	if (agg.groups.size() < 2 || agg.grouping_sets.size() > 1 || agg.expressions.size() < 2) {
+	if (agg.grouping_sets.size() > 1 || agg.expressions.empty()) {
 		return;
 	}
-	idx_t nd = 0, di = 0;
+	vector<idx_t> ds;
 	for (idx_t i = 0; i < agg.expressions.size(); i++) {
 		if (agg.expressions[i]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
 			return;
 		}
-		if (agg.expressions[i]->Cast<BoundAggregateExpression>().IsDistinct()) {
-			nd++;
-			di = i;
+		auto &d = agg.expressions[i]->Cast<BoundAggregateExpression>();
+		if (!d.IsDistinct()) {
+			continue;
+		}
+		const bool dsum = d.Function().GetName() == "sum";
+		if (!(d.Function().GetName() == "count" || dsum) || d.GetChildren().size() != 1 || d.GetFilter() || d.GetOrderBys()) {
+			return;
+		}
+		if (dsum && !(IsIntegerKey(d.GetChildren()[0]->GetReturnType()) || IsDecimalWeight(d.GetChildren()[0]->GetReturnType()))) {
+			return;
+		}
+		ds.push_back(i);
+	}
+	JoinBelow jb;
+	if (ds.empty() || !ExpandingJoinBelow(context, *agg.children[0], jb)) {
+		return;
+	}
+	const bool alone = agg.expressions.size() < 2;
+	for (idx_t di : ds) {
+		if (ds.size() < 2 && !alone) {
+			break;
+		}
+		auto &child = *agg.expressions[di]->Cast<BoundAggregateExpression>().GetChildren()[0];
+		int side;
+		idx_t col;
+		ColumnBinding b;
+		const LogicalType ct = child.GetReturnType();
+		if (!(IsIntegerKey(ct) || IsTemporalKey(ct) || IsStringKey(ct) || IsDecimalWeight(ct) ||
+		      ct.id() == LogicalTypeId::DOUBLE || ct.id() == LogicalTypeId::FLOAT)) {
+			return;
+		}
+		if (SideBelow(child, jb.layers, *jb.gets[0], *jb.gets[1], side, col, b)) {
+			if (alone && jb.key[side] == col && agg.expressions[di]->Cast<BoundAggregateExpression>().Function().GetName() == "count") {
+				return;
+			}
+		} else if (int one = -1; !OneSideBelow(child, jb.layers, *jb.gets[0], *jb.gets[1], one) || one < 0) {
+			return;
 		}
 	}
-	if (nd != 1) {
-		return;
+	for (idx_t di : ds) {
+		auto &d = agg.expressions[di]->Cast<BoundAggregateExpression>();
+		const bool dsum = d.Function().GetName() == "sum";
+		AggregateFunction fn(Identifier(dsum ? "tessera_sum_distinct" : "tessera_count_distinct"), {d.GetChildren()[0]->GetReturnType()}, d.GetReturnType(),
+		                     MarkerSize, MarkerInit, MarkerUpdate, MarkerCombine, MarkerFinalize,
+		                     FunctionNullHandling::DEFAULT_NULL_HANDLING);
+		auto marker = make_uniq<BoundAggregateExpression>(BoundAggregateFunction(fn), std::move(d.GetChildrenMutable()), nullptr,
+		                                                  make_uniq<DistinctMarker>(d.Function()), AggregateType::NON_DISTINCT);
+		marker->SetAlias(d.GetAlias());
+		agg.expressions[di] = std::move(marker);
 	}
-	auto &d = agg.expressions[di]->Cast<BoundAggregateExpression>();
-	if (!(d.Function().GetName() == "count") || d.GetChildren().size() != 1 || d.GetFilter() || d.GetOrderBys() ||
-	    !ExpandingJoinBelow(context, *agg.children[0])) {
-		return;
-	}
-	AggregateFunction fn(Identifier("tessera_count_distinct"), {d.GetChildren()[0]->GetReturnType()}, d.GetReturnType(),
-	                     MarkerSize, MarkerInit, MarkerUpdate, MarkerCombine, MarkerFinalize,
-	                     FunctionNullHandling::DEFAULT_NULL_HANDLING);
-	auto marker = make_uniq<BoundAggregateExpression>(BoundAggregateFunction(fn), std::move(d.GetChildrenMutable()), nullptr,
-	                                                  make_uniq<DistinctMarker>(d.Function()), AggregateType::NON_DISTINCT);
-	marker->SetAlias(d.GetAlias());
-	agg.expressions[di] = std::move(marker);
 }
 
 static void RestoreDistinct(LogicalOperator &op) {
@@ -3059,7 +4661,8 @@ static void RestoreDistinct(LogicalOperator &op) {
 	}
 	for (idx_t i = 0; exprs && i < exprs->size(); i++) {
 		auto &e = (*exprs)[i];
-		if (e->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE || !IsDistinctMarker(e->Cast<BoundAggregateExpression>())) {
+		if (e->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE || (!IsDistinctMarker(e->Cast<BoundAggregateExpression>()) &&
+		                                                                     !IsSumDistinctMarker(e->Cast<BoundAggregateExpression>()))) {
 			continue;
 		}
 		auto &m = e->Cast<BoundAggregateExpression>();

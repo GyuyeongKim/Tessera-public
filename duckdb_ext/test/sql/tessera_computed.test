@@ -1,0 +1,434 @@
+require tessera
+
+statement ok
+SET tessera_min_expansion = 0;
+
+statement ok
+SET tessera_min_expansion_cross = 0;
+
+statement ok
+SET tessera_min_expansion_measured = 0;
+
+statement ok
+CREATE TABLE r AS SELECT ((i * 7919) % 1500)::INTEGER AS k, ((i * 31) % 40)::INTEGER AS x, (i % 13 + 1)::INTEGER AS v,
+  ((i * 17) % 11 - 5)::INTEGER AS u, (i % 4)::INTEGER AS c, (CASE WHEN i % 9 = 0 THEN NULL ELSE i % 7 END)::INTEGER AS n,
+  ((i % 23) * 0.5)::DOUBLE AS d, ((i % 1000) // 100)::DECIMAL(9, 2) AS p, ((i % 5) * 300000000)::INTEGER AS big
+  FROM range(40000) t(i);
+
+statement ok
+CREATE TABLE s AS SELECT ((i * 104729) % 1500)::INTEGER AS k, (i % 30)::INTEGER AS y, (i % 5 + 1)::INTEGER AS w
+  FROM range(20000) t(i);
+
+statement ok
+CREATE TABLE on_case_sum AS SELECT a.x AS i, b.y AS j, SUM(CASE WHEN a.c = 1 THEN a.v ELSE 0 END) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_case_sum AS SELECT a.x AS i, b.y AS j, SUM(CASE WHEN a.c = 1 THEN a.v ELSE 0 END) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_case_sum EXCEPT ALL SELECT * FROM off_case_sum) UNION ALL (SELECT * FROM off_case_sum EXCEPT ALL SELECT * FROM on_case_sum));
+----
+0
+
+statement ok
+CREATE TABLE on_prod_one AS SELECT a.x AS i, b.y AS j, SUM(a.v * a.u) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_prod_one AS SELECT a.x AS i, b.y AS j, SUM(a.v * a.u) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_prod_one EXCEPT ALL SELECT * FROM off_prod_one) UNION ALL (SELECT * FROM off_prod_one EXCEPT ALL SELECT * FROM on_prod_one));
+----
+0
+
+statement ok
+CREATE TABLE on_const_mul AS SELECT a.x AS i, b.y AS j, SUM(2 * a.v) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_const_mul AS SELECT a.x AS i, b.y AS j, SUM(2 * a.v) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_const_mul EXCEPT ALL SELECT * FROM off_const_mul) UNION ALL (SELECT * FROM off_const_mul EXCEPT ALL SELECT * FROM on_const_mul));
+----
+0
+
+statement ok
+CREATE TABLE on_plus_one AS SELECT a.x AS i, b.y AS j, SUM(a.v + a.u) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_plus_one AS SELECT a.x AS i, b.y AS j, SUM(a.v + a.u) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_plus_one EXCEPT ALL SELECT * FROM off_plus_one) UNION ALL (SELECT * FROM off_plus_one EXCEPT ALL SELECT * FROM on_plus_one));
+----
+0
+
+statement ok
+CREATE TABLE on_times_other AS SELECT a.x AS i, b.y AS j, SUM((a.v + 1) * b.w) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_times_other AS SELECT a.x AS i, b.y AS j, SUM((a.v + 1) * b.w) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_times_other EXCEPT ALL SELECT * FROM off_times_other) UNION ALL (SELECT * FROM off_times_other EXCEPT ALL SELECT * FROM on_times_other));
+----
+0
+
+statement ok
+CREATE TABLE on_case_null AS SELECT a.x AS i, b.y AS j, SUM(CASE WHEN a.c = 1 THEN a.v END) AS s, COUNT(CASE WHEN a.c = 1 THEN a.v END) AS n FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_case_null AS SELECT a.x AS i, b.y AS j, SUM(CASE WHEN a.c = 1 THEN a.v END) AS s, COUNT(CASE WHEN a.c = 1 THEN a.v END) AS n FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_case_null EXCEPT ALL SELECT * FROM off_case_null) UNION ALL (SELECT * FROM off_case_null EXCEPT ALL SELECT * FROM on_case_null));
+----
+0
+
+statement ok
+CREATE TABLE on_coalesce AS SELECT a.x AS i, b.y AS j, SUM(COALESCE(a.n, 0)) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_coalesce AS SELECT a.x AS i, b.y AS j, SUM(COALESCE(a.n, 0)) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_coalesce EXCEPT ALL SELECT * FROM off_coalesce) UNION ALL (SELECT * FROM off_coalesce EXCEPT ALL SELECT * FROM on_coalesce));
+----
+0
+
+statement ok
+CREATE TABLE on_avg_prod AS SELECT a.x AS i, b.y AS j, AVG(a.v * a.u) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_avg_prod AS SELECT a.x AS i, b.y AS j, AVG(a.v * a.u) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_avg_prod EXCEPT ALL SELECT * FROM off_avg_prod) UNION ALL (SELECT * FROM off_avg_prod EXCEPT ALL SELECT * FROM on_avg_prod));
+----
+0
+
+statement ok
+CREATE TABLE on_minmax AS SELECT a.x AS i, b.y AS j, MIN(a.v - a.u) AS s, MAX(a.v + 1) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_minmax AS SELECT a.x AS i, b.y AS j, MIN(a.v - a.u) AS s, MAX(a.v + 1) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_minmax EXCEPT ALL SELECT * FROM off_minmax) UNION ALL (SELECT * FROM off_minmax EXCEPT ALL SELECT * FROM on_minmax));
+----
+0
+
+statement ok
+CREATE TABLE on_count_sum AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(3 * a.u) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_count_sum AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(3 * a.u) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_count_sum EXCEPT ALL SELECT * FROM off_count_sum) UNION ALL (SELECT * FROM off_count_sum EXCEPT ALL SELECT * FROM on_count_sum));
+----
+0
+
+statement ok
+CREATE TABLE on_double_case AS SELECT a.x AS i, b.y AS j, SUM(CASE WHEN a.c < 2 THEN a.d ELSE 0.0 END) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_double_case AS SELECT a.x AS i, b.y AS j, SUM(CASE WHEN a.c < 2 THEN a.d ELSE 0.0 END) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_double_case EXCEPT ALL SELECT * FROM off_double_case) UNION ALL (SELECT * FROM off_double_case EXCEPT ALL SELECT * FROM on_double_case));
+----
+0
+
+statement ok
+CREATE TABLE on_decimal_case AS SELECT a.x AS i, b.y AS j, SUM(CASE WHEN a.c = 0 THEN a.p ELSE 0 END) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_decimal_case AS SELECT a.x AS i, b.y AS j, SUM(CASE WHEN a.c = 0 THEN a.p ELSE 0 END) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_decimal_case EXCEPT ALL SELECT * FROM off_decimal_case) UNION ALL (SELECT * FROM off_decimal_case EXCEPT ALL SELECT * FROM on_decimal_case));
+----
+0
+
+statement ok
+CREATE TABLE on_left_kept AS SELECT a.x AS i, b.y AS j, SUM(CASE WHEN a.c = 1 THEN a.v ELSE 0 END) AS s FROM r a LEFT JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_left_kept AS SELECT a.x AS i, b.y AS j, SUM(CASE WHEN a.c = 1 THEN a.v ELSE 0 END) AS s FROM r a LEFT JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_left_kept EXCEPT ALL SELECT * FROM off_left_kept) UNION ALL (SELECT * FROM off_left_kept EXCEPT ALL SELECT * FROM on_left_kept));
+----
+0
+
+statement ok
+CREATE TABLE on_left_other AS SELECT a.x AS i, b.y AS j, SUM(a.v * COALESCE(b.w, 0)) AS s FROM r a LEFT JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_left_other AS SELECT a.x AS i, b.y AS j, SUM(a.v * COALESCE(b.w, 0)) AS s FROM r a LEFT JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_left_other EXCEPT ALL SELECT * FROM off_left_other) UNION ALL (SELECT * FROM off_left_other EXCEPT ALL SELECT * FROM on_left_other));
+----
+0
+
+statement ok
+CREATE TABLE on_group_plus AS SELECT a.x + 1 AS i, b.y AS j, COUNT(*) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x + 1, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_group_plus AS SELECT a.x + 1 AS i, b.y AS j, COUNT(*) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x + 1, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_group_plus EXCEPT ALL SELECT * FROM off_group_plus) UNION ALL (SELECT * FROM off_group_plus EXCEPT ALL SELECT * FROM on_group_plus));
+----
+0
+
+statement ok
+CREATE TABLE on_key_plus AS SELECT a.x AS i, b.y AS j, COUNT(*) AS s FROM r a JOIN s b ON a.k + 1 = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_key_plus AS SELECT a.x AS i, b.y AS j, COUNT(*) AS s FROM r a JOIN s b ON a.k + 1 = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_key_plus EXCEPT ALL SELECT * FROM off_key_plus) UNION ALL (SELECT * FROM off_key_plus EXCEPT ALL SELECT * FROM on_key_plus));
+----
+0
+
+statement ok
+CREATE TABLE on_having_neg AS SELECT a.x AS i, b.y AS j, SUM(a.u + a.c - 1) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y HAVING SUM(a.u + a.c - 1) >= 2;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_having_neg AS SELECT a.x AS i, b.y AS j, SUM(a.u + a.c - 1) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y HAVING SUM(a.u + a.c - 1) >= 2;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_having_neg EXCEPT ALL SELECT * FROM off_having_neg) UNION ALL (SELECT * FROM off_having_neg EXCEPT ALL SELECT * FROM on_having_neg));
+----
+0
+
+statement ok
+CREATE TABLE on_count_case AS SELECT a.x AS i, b.y AS j, COUNT(CASE WHEN a.c = 1 THEN a.v END) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_count_case AS SELECT a.x AS i, b.y AS j, COUNT(CASE WHEN a.c = 1 THEN a.v END) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_count_case EXCEPT ALL SELECT * FROM off_count_case) UNION ALL (SELECT * FROM off_count_case EXCEPT ALL SELECT * FROM on_count_case));
+----
+0
+
+statement ok
+CREATE TABLE on_count_expr AS SELECT a.x AS i, b.y AS j, COUNT(a.v + a.u) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_count_expr AS SELECT a.x AS i, b.y AS j, COUNT(a.v + a.u) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_count_expr EXCEPT ALL SELECT * FROM off_count_expr) UNION ALL (SELECT * FROM off_count_expr EXCEPT ALL SELECT * FROM on_count_expr));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_having_neg;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM(a.v * a.big) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<!REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM(CASE WHEN a.c = 1 THEN a.v ELSE 0 END) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM(a.v * a.u) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM(2 * a.v) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM(a.v + a.u) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM((a.v + 1) * b.w) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM(CASE WHEN a.c = 1 THEN a.v END) AS s, COUNT(CASE WHEN a.c = 1 THEN a.v END) AS n FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM(COALESCE(a.n, 0)) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, MIN(a.v - a.u) AS s, MAX(a.v + 1) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(3 * a.u) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM(CASE WHEN a.c < 2 THEN a.d ELSE 0.0 END) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x + 1 AS i, b.y AS j, COUNT(*) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x + 1, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(CASE WHEN a.c = 1 THEN a.v END) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(a.v + a.u) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM(a.d / a.v) AS s, SUM(a.d * 1e300 * 1e300) AS t FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+SET ieee_floating_point_ops = false;
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM(a.d / a.v) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<!REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+RESET ieee_floating_point_ops;

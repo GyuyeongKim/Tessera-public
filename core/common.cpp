@@ -4,12 +4,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#include "query.hpp"
 #include "tessera.hpp"
 
 namespace tessera {
@@ -145,6 +147,69 @@ OutSpace::~OutSpace() {
   for (int i = 0; i < n_files; i++) {
     if (files[i].fd >= 0) close(files[i].fd);
   }
+}
+
+namespace {
+struct Wide256 {
+  unsigned __int128 hi = 0, lo = 0;
+};
+Wide256 mul_wide(__int128 a, __int128 b) {
+  const bool neg = (a < 0) != (b < 0);
+  const unsigned __int128 ua = a < 0 ? -(unsigned __int128)a : (unsigned __int128)a;
+  const unsigned __int128 ub = b < 0 ? -(unsigned __int128)b : (unsigned __int128)b;
+  const uint64_t a0 = (uint64_t)ua, a1 = (uint64_t)(ua >> 64), b0 = (uint64_t)ub, b1 = (uint64_t)(ub >> 64);
+  const unsigned __int128 p00 = (unsigned __int128)a0 * b0, p01 = (unsigned __int128)a0 * b1;
+  const unsigned __int128 p10 = (unsigned __int128)a1 * b0, p11 = (unsigned __int128)a1 * b1;
+  const unsigned __int128 mid = (p00 >> 64) + (uint64_t)p01 + (uint64_t)p10;
+  Wide256 r;
+  r.lo = ((unsigned __int128)(uint64_t)mid << 64) | (uint64_t)p00;
+  r.hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+  if (neg) {
+    r.lo = ~r.lo + 1;
+    r.hi = ~r.hi + (r.lo == 0 ? 1 : 0);
+  }
+  return r;
+}
+Wide256 sub_wide(const Wide256 &a, const Wide256 &b) {
+  Wide256 r;
+  r.lo = a.lo - b.lo;
+  r.hi = a.hi - b.hi - (a.lo < b.lo ? 1 : 0);
+  return r;
+}
+long double wide_value(Wide256 a) {
+  const bool neg = (__int128)a.hi < 0;
+  if (neg) {
+    a.lo = ~a.lo + 1;
+    a.hi = ~a.hi + (a.lo == 0 ? 1 : 0);
+  }
+  const long double v = std::ldexp((long double)a.hi, 128) + (long double)a.lo;
+  return neg ? -v : v;
+}
+}
+
+int stat_value(int op, int64_t n, const __int128 *s, double *value) {
+  *value = 0;
+  if (n < 1 || op < 1 || op > 7) return 1;
+  const bool sample = op == 2 || op == 4 || op == 6;
+  if (sample && n == 1) return 1;
+  const __int128 sx = s[0], sxx = s[1];
+  const long double mx = wide_value(sub_wide(mul_wide(n, sxx), mul_wide(sx, sx)));
+  const long double den = sample ? (long double)n * (long double)(n - 1) : (long double)n * (long double)n;
+  if (op <= 4) {
+    const long double v = mx / den;
+    *value = (double)(op <= 2 ? v : std::sqrt(v));
+    return 0;
+  }
+  const __int128 sy = s[2], syy = s[3], sxy = s[4];
+  const long double c = wide_value(sub_wide(mul_wide(n, sxy), mul_wide(sx, sy)));
+  if (op <= 6) {
+    *value = (double)(c / den);
+    return 0;
+  }
+  const long double my = wide_value(sub_wide(mul_wide(n, syy), mul_wide(sy, sy)));
+  if (mx == 0 || my == 0) return 2;
+  *value = (double)(c / std::sqrt(mx * my));
+  return 0;
 }
 
 }

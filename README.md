@@ -181,27 +181,36 @@ one portable build of the sparse path.
 
 - Self-joins and joins of two relations grouped by columns of both sides:
   `SELECT a.x, b.y, COUNT(*) FROM R a JOIN S b ON a.k = b.k GROUP BY a.x, b.y`.
-- Aggregates: `COUNT(*)`, `COUNT` of a column, `COUNT(DISTINCT a.k)`, `SUM(a.v * b.w)`, `SUM(a.v)`,
-  `AVG` of such an argument, and a count, a sum and an average of one argument together.
-- Pair filters between the two sides' group columns: `<`, `<=`, `>`, `>=`, `<>`, and `IS DISTINCT FROM`.
+- Aggregates: `COUNT(*)`, `COUNT` of a column, `SUM`, `AVG`, `MIN`, `MAX`, `COUNT(DISTINCT)` and `SUM(DISTINCT)` of
+  one side's column, and `VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, `STDDEV_SAMP`, `COVAR_POP`, `COVAR_SAMP` and `CORR` of
+  integer columns, computed from exact sums. Several of them run together in one pass, each with an optional
+  `FILTER (WHERE ...)` on one side's columns.
+- Arguments: a product over one side or of one side's column and the other's (`SUM(a.v * b.w)`), a sum or a difference
+  of one column of each side (`MIN(a.v + b.w)`, `MAX(b.t - a.t)`), and values computed from one side's columns with
+  `CASE`, `COALESCE`, constants and arithmetic (`SUM(CASE WHEN a.c = 1 THEN a.v ELSE 0 END)`, `SUM((a.c + 1) * b.w)`).
+- Pair filters between the two sides' group columns: `<`, `<=`, `>`, `>=`, `<>`, and `IS DISTINCT FROM`. Up to four
+  such comparisons between other columns of the two sides (`a.price < b.price`), on integers, doubles, dates and
+  timestamps.
+- `LEFT` and `RIGHT` joins. As in SQL, a row without a match joins a row of NULLs, which forms its own group.
+- Joins with further relations: the names or categories of the values looked up in other tables
+  (`JOIN items ta ON a.x = ta.x ... GROUP BY ta.name, tb.name`), a relation joined to the key, and in DuckDB chains of
+  three and four relations grouped by their two ends.
 - Keys of several columns (`a.k = b.k AND a.day = b.day`), and keys computed from one side's columns
   (`a.k % 100 = b.k % 100`, `upper(a.s) = upper(b.s)`).
 - Further group columns (`GROUP BY a.category, a.x, b.x`), groups computed from one side's columns that cannot raise
-  an error (`a.x % 10`, `upper(a.s)`, `date_trunc('month', a.ts)`), and group columns with NULLs, which form their own
-  group.
+  an error (`a.x % 10`, `upper(a.s)`, `date_trunc('month', a.ts)`), group columns with NULLs, which form their own
+  group, groups of one side only, and no `GROUP BY` (one row).
 - Expressions of the groups and aggregates in the select list (`a.c || '-' || a.x`, `COUNT(*) * 2`), `HAVING`,
   `ORDER BY agg DESC LIMIT n [OFFSET m]`, window functions above the aggregate, and `SELECT DISTINCT a.x, b.x`.
 - The top values of each group, `RANK()` or `ROW_NUMBER() OVER (PARTITION BY a.x ORDER BY agg DESC) <= k`: the window
   stays above, and the operator keeps only the cells that can reach it. DuckDB, PostgreSQL, and Spark.
 - Several different sums in one query, computed in one pass over the joined rows, such as a cosine
-  (`SUM(a.v * b.v) / (sqrt(SUM(a.v * a.v)) * sqrt(SUM(b.v * b.v)))`) or a Pearson correlation. Floating-point weights in
-  DuckDB, PostgreSQL, and Spark, and integers in DuckDB. Each sum must be a product over one side or a product of one
-  side's and the other's, written left to right.
+  (`SUM(a.v * b.v) / (sqrt(SUM(a.v * a.v)) * sqrt(SUM(b.v * b.v)))`) or a Pearson correlation.
 - Filters on either side or on both, with different filters on the two sides.
-- Inputs: tables; in PostgreSQL also row-level security, partitioned and inherited tables, subqueries, views, CTEs,
-  set-returning functions, foreign tables and `TABLESAMPLE`; in DuckDB also pandas DataFrames, Parquet and CSV files
-  (see [Engines](#engines)), Arrow tables and Polars frames, table functions such as `read_csv`, CTEs, a subquery's
-  `DISTINCT` or aggregate, and the last join of three relations; in Spark any plan.
+- Inputs: tables, subqueries and their computed columns, views, and CTEs; in PostgreSQL also row-level security,
+  partitioned and inherited tables, set-returning functions, foreign tables and `TABLESAMPLE`; in DuckDB also pandas
+  DataFrames, Parquet and CSV files (see [Engines](#engines)), Arrow tables and Polars frames, table functions such as
+  `read_csv`, and a subquery's `DISTINCT` or aggregate; in Spark any plan.
 - Item similarity (cosine, Jaccard, Dice, overlap) above a threshold.
 
 Keys and groups can be integers, strings, dates and timestamps, and, held as their text, decimals, booleans and in

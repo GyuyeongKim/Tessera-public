@@ -18,7 +18,7 @@ enum class TesseraPairMode : uint8_t {
 };
 
 struct TesseraSum {
-	enum Kind : uint8_t { SUM, AVG, COUNT, HIDDEN };
+	enum Kind : uint8_t { SUM, AVG, COUNT, HIDDEN, MIN, MAX, STAT };
 	bool v_int = false;
 	LogicalType sum_type, prod_type;
 	idx_t factors[2] = {0, 0};
@@ -27,13 +27,20 @@ struct TesseraSum {
 	int64_t null_like = -1;
 	idx_t div = 0;
 	LogicalType avg_input;
+	uint8_t combine = 0;
+	uint8_t distinct = 0;
+	bool text = false;
+	bool fbits = false;
+	uint8_t stat = 0;
+	idx_t st[4] = {0, 0, 0, 0};
+	bool square = false;
+	int64_t null_or = -1;
 };
 
 struct TesseraPlanInfo {
 	ColumnBinding k_bind, x_bind, v_bind;
 	bool has_value = false;
 	bool distinct_keys = false;
-	bool distinct_only = false;
 	bool eager = false;
 	idx_t k_pos = 0, x_pos = 0, v_pos = DConstants::INVALID_INDEX;
 	TesseraPairMode mode = TesseraPairMode::FULL;
@@ -42,9 +49,7 @@ struct TesseraPlanInfo {
 	bool k_str = false, x_str = false;
 	shared_ptr<Expression> x_compress[2];
 	bool cross = false, y_str = false;
-	LogicalType y_type;
 	struct TupleCol {
-		LogicalType type;
 		bool str = false;
 		bool nullable = false;
 		int64_t off = 0;
@@ -65,8 +70,16 @@ struct TesseraPlanInfo {
 	vector<uint8_t> aggs;
 	vector<TesseraSum> sums;
 	bool sum_nulls = false;
+	bool outer = false;
+	uint64_t outer_null = 0;
+	vector<double> outer_v;
+	vector<int64_t> outer_iv;
+	vector<Value> outer_y;
+	vector<int> row_ops;
+	vector<bool> row_doubles;
 	LogicalType avg_input;
 	bool symmetric = false;
+	vector<bool> scalar_zero;
 	bool KDict() const {
 		return nk > 1 || k_str;
 	}
@@ -105,7 +118,7 @@ struct TesseraPlanInfo {
 	TesseraGroupOf group_of = TesseraGroupOf::EACH;
 	int sim_measure = 0;
 	double min_sim = 0;
-	LogicalType x_type, v_type, agg_type;
+	LogicalType agg_type;
 	bool v_int = false;
 	LogicalType prod_type;
 };

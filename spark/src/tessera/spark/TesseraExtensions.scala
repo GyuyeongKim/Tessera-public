@@ -8,10 +8,12 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.SparkSessionExtensions
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Complete, Count, Sum}
-import org.apache.spark.sql.catalyst.plans.Inner
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, Limit, LimitAndOffset, LogicalPlan,
-  OffsetAndLimit, Project, ReturnAnswer, Sort, Window, WindowGroupLimit}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction, Average, Complete, Corr, Count,
+  CovPopulation, CovSample, First, Max, Min, StddevPop, StddevSamp, Sum, VariancePop, VarianceSamp}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, RightOuter}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Expand, Filter, Join, JoinHint, Limit, LimitAndOffset,
+  LogicalPlan, OffsetAndLimit, Project, ReturnAnswer, Sort, Window, WindowGroupLimit}
+import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{BinaryExecNode, FilterExec, ProjectExec, SparkPlan, SparkStrategy,
   TakeOrderedAndProjectExec, UnaryExecNode}
 import org.apache.spark.sql.execution.adaptive.LogicalQueryStage
@@ -50,11 +52,11 @@ object TesseraLimit {
       case _ => -1
     }
 
-  def run(a: LogicalPlan, ka: Attribute, b: Option[(LogicalPlan, Attribute)]): Boolean = {
+  def run(a: LogicalPlan, ka: Attribute, b: Option[(LogicalPlan, Attribute)], quiet: Boolean = false): Boolean = {
     val c = SQLConf.get
     val theta = c.getConfString(if (b.isDefined) "spark.tessera.minExpansionCross" else "spark.tessera.minExpansion",
       "0").toDouble
-    val verbose = c.getConfString("spark.tessera.verbose", "false").toBoolean
+    val verbose = !quiet && c.getConfString("spark.tessera.verbose", "false").toBoolean
     if (theta <= 0 && !verbose) return true
     val e = expansion(a, ka, b)
     val ok = theta <= 0 || e < 0 || e >= theta
@@ -66,8 +68,107 @@ object TesseraLimit {
   }
 }
 
+object TesseraJoinOrder extends Rule[LogicalPlan] with PredicateHelper {
+  private val MaxRelations = 8
+
+  def apply(plan: LogicalPlan): LogicalPlan =
+    if (!SQLConf.get.getConfString("spark.tessera.joinOrder", "true").toBoolean) plan
+    else plan.transformDown { case a: Aggregate => rotated(a).getOrElse(a) }
+
+  private def safe(e: Expression): Boolean = e match {
+    case And(l, r) => safe(l) && safe(r)
+    case Or(l, r) => safe(l) && safe(r)
+    case Not(c) => safe(c)
+    case IsNull(c) => TesseraCross.safeGroup(c)
+    case IsNotNull(c) => TesseraCross.safeGroup(c)
+    case b: BinaryComparison => TesseraCross.safeGroup(b.left) && TesseraCross.safeGroup(b.right)
+    case _ => false
+  }
+
+  private def joinUnder(p: LogicalPlan): Option[Join] = p match {
+    case j: Join => Some(j)
+    case Project(list, c) if list.forall(_.isInstanceOf[AttributeReference]) => joinUnder(c)
+    case _ => None
+  }
+
+  private def flat(j: Join): Option[(Seq[LogicalPlan], Seq[Expression])] = j match {
+    case Join(l, r, Inner, cond, JoinHint.NONE) =>
+      val (ls, lc) = inputs(l)
+      val (rs, rc) = inputs(r)
+      Some((ls ++ rs, lc ++ rc ++ cond.toSeq.flatMap(splitConjunctivePredicates)))
+    case _ => None
+  }
+  private def inputs(p: LogicalPlan): (Seq[LogicalPlan], Seq[Expression]) =
+    joinUnder(p).flatMap(flat).getOrElse((Seq(p), Nil))
+
+  private def rotated(a: Aggregate): Option[Aggregate] = {
+    def top(p: LogicalPlan): Option[Join] = p match {
+      case j: Join => Some(j)
+      case Project(_, c) => top(c)
+      case _ => None
+    }
+    val j = top(a.child) match {
+      case Some(x) => x
+      case None => return None
+    }
+    val (rels, conds) = flat(j) match {
+      case Some(x) => x
+      case None => return None
+    }
+    val n = rels.size
+    if (n < 3 || n > MaxRelations || !conds.forall(c => c.deterministic && safe(c))) return None
+    val refs = conds.map(c => (0 until n).filter(i => c.references.exists(at => rels(i).outputSet.contains(at))).toSet)
+    val columns = AttributeSet(rels.flatMap(_.output))
+    if (refs.exists(_.size < 2) || !conds.forall(_.references.subsetOf(columns))) return None
+    def order(s: Set[Int]): Option[Seq[Int]] = {
+      var have = Seq(s.min)
+      var grows = true
+      while (grows && have.size < s.size) {
+        val next = s.toSeq.sorted.find(i => !have.contains(i) && refs.exists(r => r(i) && r.subsetOf(have.toSet + i)))
+        grows = next.isDefined
+        have = have ++ next
+      }
+      if (have.size == s.size) Some(have) else None
+    }
+    def tree(o: Seq[Int]): LogicalPlan = {
+      var have = Set(o.head)
+      var used = Set.empty[Int]
+      o.tail.foldLeft(rels(o.head)) { (p, i) =>
+        have += i
+        val cs = conds.indices.filter(c => !used(c) && refs(c).subsetOf(have))
+        used ++= cs
+        Join(p, rels(i), Inner, cs.map(conds).reduceOption((x, y) => And(x, y)), JoinHint.NONE)
+      }
+    }
+    val everyone = (0 until n).toSet
+    val written = (0 until inputs(j.left)._1.size).toSet
+    val splits = (0 until (1 << (n - 1)) - 1).flatMap { m =>
+      val s = everyone.filter(i => i == 0 || ((m >> (i - 1)) & 1) == 1)
+      val t = everyone -- s
+      val cross = conds.indices.filter(c => !refs(c).subsetOf(s) && !refs(c).subsetOf(t))
+      for (os <- order(s); ot <- order(t) if cross.nonEmpty) yield (s, tree(os), tree(ot), cross)
+    }
+    val byRows = splits.forall { case (_, l, r, _) => l.stats.rowCount.isDefined && r.stats.rowCount.isDefined }
+    def size(p: LogicalPlan): BigInt = if (byRows) p.stats.rowCount.get else p.stats.sizeInBytes
+    val ranked = splits.map { case (s, l, r, cross) => (size(l) + size(r), if (s == written) 0 else 1, s, l, r, cross) }
+      .sortBy(x => (x._1, x._2))
+    ranked.iterator.map { case (_, _, s, l, r, cross) =>
+      if (s == written) (s, a)
+      else {
+        val pair = Join(l, r, Inner, Some(cross.map(conds).reduce((x, y) => And(x, y))), JoinHint.NONE)
+        (s, a.copy(child = a.child.transformDown { case x if x eq j => Project(j.output, pair) }))
+      }
+    }.find { case (_, cand) => TesseraStrategy.takes(cand) }.flatMap {
+      case (s, cand) => if (s == written) None else Some(cand)
+    }
+  }
+}
+
 class TesseraExtensions extends (SparkSessionExtensions => Unit) {
-  override def apply(e: SparkSessionExtensions): Unit = e.injectPlannerStrategy(_ => TesseraStrategy)
+  override def apply(e: SparkSessionExtensions): Unit = {
+    e.injectPlannerStrategy(_ => TesseraStrategy)
+    e.injectPreCBORule(_ => TesseraJoinOrder)
+  }
 }
 
 case class TesseraSpec(kinds: Seq[Int], kIdx: Int, xIdx: Int, vIdx: Int, kType: DataType, xType: DataType,
@@ -81,6 +182,14 @@ object TesseraStrategy extends SparkStrategy with PredicateHelper {
   private lazy val cpuOk = TesseraNative.supported()
 
   private def on: Boolean = cpuOk && SQLConf.get.getConfString("spark.tessera.enabled", "true").toBoolean
+
+  def takes(a: Aggregate): Boolean = on && (matchAgg(a) match {
+    case Some((spec, left)) => TesseraLimit.run(left, left.output(spec.kIdx), None, quiet = true)
+    case None => TesseraCross.matchCross(a).orElse(TesseraCross.matchCross(a, nullOk = true)).exists {
+      case (spec, xp, yp, _, _, _) =>
+        TesseraLimit.run(xp, xp.output(spec.kx.head), Some((yp, yp.output(spec.ky.head))), quiet = true)
+    }
+  })
 
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
     case n: TesseraSimNode =>
@@ -130,7 +239,61 @@ object TesseraStrategy extends SparkStrategy with PredicateHelper {
     }
   }
 
-  private def tesseraOf(a: Aggregate): Option[(Set[ExprId], (Option[Expression], Long, Option[TesseraRankTop]) => SparkPlan)] = {
+  private def undistinct(a: Aggregate): Aggregate = a.child match {
+    case Aggregate(innerGroups, innerAggs, Expand(projections, eout, child), _) =>
+      val g = a.groupingExpressions.size
+      val d = innerGroups.size - g - 1
+      val attrs = innerGroups.collect { case at: Attribute => at }
+      if (d < 2 || attrs.size != innerGroups.size || eout.size < g + d + 1 || projections.exists(_.size != eout.size) ||
+          !a.groupingExpressions.zip(attrs).forall { case (ge: Attribute, at) => ge.exprId == at.exprId; case _ => false } ||
+          !attrs.zip(eout).forall { case (at, o) => at.exprId == o.exprId }) return a
+      val gid = attrs.last
+      def isNull(e: Expression) = e match { case Literal(null, _) => true; case _ => false }
+      val byId = projections.flatMap { p => p(g + d) match { case IntegerLiteral(i) => Some(i -> p); case _ => None } }.toMap
+      if (byId.size != projections.size || byId.exists { case (i, p) => i > 0 && !p.drop(g + d + 1).forall(isNull) } ||
+          byId.get(0).exists(_.drop(g + d + 1).exists(_.foldable))) return a
+      val pos = eout.map(_.exprId).zipWithIndex.toMap
+      val groups = projections.head.take(g)
+      var ok = true
+      def gidIs(f: Option[Expression]) = f match {
+        case Some(EqualTo(at: Attribute, IntegerLiteral(i))) if at.exprId == gid.exprId => Some(i)
+        case _ => None
+      }
+      def column(i: Int, lo: Int, hi: Int)(c: Expression): Expression = c match {
+        case at: Attribute if pos.get(at.exprId).exists(k => k >= lo && k < hi) && byId.contains(i) &&
+            !isNull(byId(i)(pos(at.exprId))) => byId(i)(pos(at.exprId))
+        case l: Literal if i == 0 => l
+        case _ => ok = false; c
+      }
+      def regular(op: Attribute): Expression = innerAggs.collectFirst {
+        case al @ Alias(ae: AggregateExpression, _) if al.exprId == op.exprId => ae
+      } match {
+        case Some(ae) if !ae.isDistinct && ae.filter.isEmpty =>
+          ae.copy(aggregateFunction = ae.aggregateFunction.withNewChildren(
+            ae.aggregateFunction.children.map(column(0, g + d + 1, eout.size))).asInstanceOf[AggregateFunction])
+        case _ => ok = false; op
+      }
+      val aggs = a.aggregateExpressions.map(_.transformDown {
+        case Coalesce(Seq(AggregateExpression(First(op: Attribute, true), _, false, f, _), _: Literal)) if gidIs(f).contains(0) =>
+          regular(op)
+        case AggregateExpression(First(op: Attribute, true), _, false, f, _) if gidIs(f).contains(0) => regular(op)
+        case ae @ AggregateExpression(af, _, false, f, _) if gidIs(f).exists(_ > 0) =>
+          ae.copy(aggregateFunction = af.withNewChildren(af.children.map(column(gidIs(f).get, g, g + d)))
+            .asInstanceOf[AggregateFunction], isDistinct = true, filter = None)
+        case ae: AggregateExpression => ok = false; ae
+        case at: Attribute if pos.get(at.exprId).exists(_ < g) => groups(pos(at.exprId))
+        case at: Attribute if pos.contains(at.exprId) || at.exprId == gid.exprId => ok = false; at
+      } match {
+        case n: NamedExpression => n
+        case _ => return a
+      })
+      val r = a.copy(groupingExpressions = groups, aggregateExpressions = aggs, child = child)
+      if (ok && r.resolved && r.output.map(o => (o.exprId, o.dataType)) == a.output.map(o => (o.exprId, o.dataType))) r else a
+    case _ => a
+  }
+
+  private def tesseraOf(a0: Aggregate): Option[(Set[ExprId], (Option[Expression], Long, Option[TesseraRankTop]) => SparkPlan)] = {
+    val a = undistinct(a0)
     def outputKinds(partition: Set[ExprId]) = a.output.zipWithIndex.collect { case (at, i) if partition(at.exprId) => i }
     def aggCols(agg: Seq[Boolean]) = agg.zip(a.output).collect { case (true, at) => at.exprId }.toSet
     matchAgg(a) match {
@@ -140,7 +303,7 @@ object TesseraStrategy extends SparkStrategy with PredicateHelper {
           val cols = aggCols(spec.kinds.map(_ == 2))
           val prune = !(spec.vInt && !spec.ansi)
           def groupOf(r: TesseraRankTop): Option[(Long, Int)] = outputKinds(r.partition).map(spec.kinds) match {
-            case Seq(s) if s < 2 && prune && spec.simMeasure == 0 =>
+            case Seq(s) if s < 2 && prune =>
               Some((r.limit, if (spec.mode == 0 || spec.mode == 3) 0 else if ((s == 0) == spec.col0Smaller) 1 else 2))
             case _ => None
           }
@@ -160,7 +323,7 @@ object TesseraStrategy extends SparkStrategy with PredicateHelper {
             case _ => planLater(base)
           }
           val cols = if (proj.isDefined) Set.empty[ExprId] else aggCols(spec.kinds.map(_._1 == 2))
-          val prune = spec.two || !(spec.vInt && !spec.ansi)
+          val prune = (spec.two || !(spec.vInt && !spec.ansi)) && !spec.scalar
           def groupOf(r: TesseraRankTop): Option[(Long, Int)] = {
             val parts = outputKinds(r.partition).map(spec.kinds)
             val side = parts.headOption.map(_._1).getOrElse(-1)
@@ -398,7 +561,9 @@ object TesseraStrategy extends SparkStrategy with PredicateHelper {
 
 case class TesseraPart(n: Int, k: Array[Long], kBytes: Array[Byte], kOffs: Array[Int], x: Array[Long],
                        xBytes: Array[Byte], xOffs: Array[Int], v: Array[Double], iv: Array[Long] = null,
-                       many: Array[Double] = null, manyNulls: Array[Long] = null, manyI: Array[Long] = null)
+                       many: Array[Double] = null, manyNulls: Array[Long] = null, manyI: Array[Long] = null,
+                       nullKeys: Array[Int] = null, f: Array[Long] = null,
+                       text: Array[(Array[Byte], Array[Int])] = null, errRow: InternalRow = null)
 
 object TesseraPairFilter {
   def cols(v: Long, dict: Boolean, b: Array[Byte], o: Array[Long], t: Seq[DataType], nulls: Seq[Boolean]): Array[Any] =
@@ -496,8 +661,20 @@ case class TesseraCrossSpec(kinds: Seq[(Int, Int)], kx: Seq[Int], ky: Seq[Int], 
                             yNull: Seq[Boolean] = Nil, groupTopk: Long = -1L, groupOf: Int = 0,
                             manySums: Seq[(Seq[Int], Seq[Int])] = Nil, manyNull: Boolean = false,
                             manyCount: Seq[Boolean] = Nil, manyBits: Seq[Int] = Nil,
-                            manyTypes: Seq[(Seq[DataType], Seq[DataType])] = Nil) {
+                            manyTypes: Seq[(Seq[DataType], Seq[DataType])] = Nil, manyOps: Seq[Int] = Nil,
+                            manyCombine: Seq[Int] = Nil, manyDistinct: Seq[Int] = Nil,
+                            outer: Boolean = false, rowOps: Seq[Int] = Nil, rowX: Seq[Int] = Nil, rowY: Seq[Int] = Nil,
+                            manyOuterNull: Long = 0L, manyOuterV: Seq[Double] = Nil, manyOuterIV: Seq[Long] = Nil,
+                            yOuter: Seq[Any] = Nil, rowErrX: Seq[Int] = Nil, rowErrY: Seq[Int] = Nil,
+                            raiseX: Seq[Expression] = Nil, raiseY: Seq[Expression] = Nil, scalar: Boolean = false,
+                            manyDec: Seq[(Int, Int)] = Nil, manyPow: Seq[(Seq[Int], Seq[Int])] = Nil,
+                            manyStat: Seq[(Int, Seq[Int], Expression)] = Nil) {
   private def single(t: Seq[DataType]) = t.size == 1 && TesseraCross.heldAsLong(t.head)
+  def manyText(m: Int): Int =
+    if (manyOps.lift(m).getOrElse(0) == 0 || m >= manyTypes.size) 0
+    else if (manyTypes(m)._1 == Seq(StringType)) 1 else if (manyTypes(m)._2 == Seq(StringType)) 2 else 0
+  def manyCoded(m: Int): Boolean =
+    m < manyTypes.size && (manyTypes(m)._1 == Seq(StringType) || manyTypes(m)._2 == Seq(StringType))
   def kStr: Boolean = !single(kxTypes)
   def xDict: Boolean = !single(xTypes) || xNull.contains(true)
   def yDict: Boolean = !single(yTypes) || yNull.contains(true)
@@ -625,6 +802,15 @@ object TesseraPacking {
 object TesseraCross extends PredicateHelper {
   def isInt(t: DataType): Boolean = t == IntegerType || t == LongType || t == ShortType
   def isTemporal(t: DataType): Boolean = t == DateType || t == TimestampType || t == TimestampNTZType
+  def rowKey(r: InternalRow, i: Int, t: DataType): Long = t match {
+    case DoubleType | FloatType =>
+      val k = floatKey(if (t == DoubleType) r.getDouble(i) else r.getFloat(i).toDouble)
+      if (k >= 0) k else k ^ Long.MaxValue
+    case _ => int(r, i, t)
+  }
+  def floatKey(d: Double): Long = java.lang.Double.doubleToLongBits(if (d == 0.0) 0.0 else d)
+  def isDec18(t: DataType): Boolean = t match { case d: DecimalType => d.precision <= 18 && d.scale >= 0; case _ => false }
+  def textSums(types: Seq[Seq[DataType]]): Seq[Int] = types.indices.filter(m => types(m) == Seq(StringType))
   def heldAsLong(t: DataType): Boolean = isInt(t) || isTemporal(t)
   def isTextKey(t: DataType): Boolean = t.isInstanceOf[DecimalType] || t == BooleanType
   def bytesOf(r: InternalRow, i: Int, t: DataType): Array[Byte] = t match {
@@ -646,8 +832,20 @@ object TesseraCross extends PredicateHelper {
   }
   def int(r: InternalRow, i: Int, t: DataType): Long = t match {
     case LongType | TimestampType | TimestampNTZType => r.getLong(i); case ShortType => r.getShort(i).toLong
+    case ByteType => r.getByte(i).toLong
     case d: DecimalType => r.getDecimal(i, d.precision, d.scale).toUnscaledLong
+    case DoubleType => floatKey(r.getDouble(i)); case FloatType => floatKey(r.getFloat(i).toDouble)
     case _ => r.getInt(i).toLong
+  }
+  def statOp(f: AggregateFunction): Int = f match {
+    case _: VariancePop => 1
+    case v: VarianceSamp if v.nullOnDivideByZero => 2
+    case _: StddevPop => 3
+    case v: StddevSamp if v.nullOnDivideByZero => 4
+    case _: CovPopulation => 5
+    case v: CovSample if v.nullOnDivideByZero => 6
+    case v: Corr if v.nullOnDivideByZero => 7
+    case _ => 0
   }
 
   def joinBelow(p: LogicalPlan): Option[(Join, Map[ExprId, Attribute], Seq[Alias])] = TesseraStrategy.through(p) match {
@@ -688,24 +886,160 @@ object TesseraCross extends PredicateHelper {
       case t: TruncTimestamp => t.format.foldable && safeGroup(t.timestamp)
       case f @ (_: Year | _: Month | _: DayOfMonth | _: Quarter | _: DayOfWeek | _: DayOfYear | _: Hour | _: Minute) =>
         f.children.forall(safeGroup)
+      case c: Coalesce => c.children.forall(safeGroup)
       case _ => false
     })
   }
 
-  def matchCross(agg: Aggregate, nullOk: Boolean = false): Option[(TesseraCrossSpec, LogicalPlan, LogicalPlan,
+  def safeWeight(e: Expression): Boolean = {
+    def arith(b: BinaryArithmetic, mode: EvalMode.Value): Boolean =
+      (b.dataType == DoubleType || isInt(b.dataType) && mode == EvalMode.LEGACY) && safeWeight(b.left) && safeWeight(b.right)
+    e.deterministic && (e match {
+      case _: AttributeReference => true
+      case l: Literal => l.value != null
+      case a: Add => arith(a, a.evalContext.evalMode)
+      case s: Subtract => arith(s, s.evalContext.evalMode)
+      case m: Multiply => arith(m, m.evalContext.evalMode)
+      case u: UnaryMinus => (u.dataType == DoubleType || isInt(u.dataType) && !u.failOnError) && safeWeight(u.child)
+      case c: Cast => ((c.dataType == DoubleType && (isInt(c.child.dataType) || c.child.dataType == DoubleType)) ||
+                       (c.dataType == LongType && isInt(c.child.dataType))) && safeWeight(c.child)
+      case c: CaseWhen => c.elseValue.forall(safeWeight) && c.branches.forall { case (p, v) => safeCond(p) && safeWeight(v) }
+      case i: If => safeCond(i.predicate) && safeWeight(i.trueValue) && safeWeight(i.falseValue)
+      case c: Coalesce => c.children.forall(safeWeight)
+      case u: UnscaledValue => safeWeight(u.child)
+      case _ => false
+    })
+  }
+
+  def safeString(e: Expression): Boolean = e.deterministic && e.dataType == StringType && (e match {
+    case _: AttributeReference => true
+    case u: Upper => safeString(u.child)
+    case l: Lower => safeString(l.child)
+    case _ => false
+  })
+
+  def raisingWeight(e: Expression): Boolean = {
+    def int(t: DataType) = t == IntegerType || t == LongType
+    e.deterministic && (e match {
+      case a: AttributeReference => int(a.dataType) || a.dataType == DoubleType
+      case l: Literal => l.value != null && (int(l.dataType) || l.dataType == DoubleType)
+      case b: BinaryArithmetic if b.isInstanceOf[Add] || b.isInstanceOf[Subtract] || b.isInstanceOf[Multiply] ||
+          b.isInstanceOf[Divide] || b.isInstanceOf[Remainder] || b.isInstanceOf[IntegralDivide] =>
+        (int(b.dataType) || b.dataType == DoubleType) && b.evalMode != EvalMode.TRY && b.children.forall(raisingWeight)
+      case u: UnaryMinus => (int(u.dataType) || u.dataType == DoubleType) && raisingWeight(u.child)
+      case c: Cast => (c.dataType == LongType || c.dataType == DoubleType) && int(c.child.dataType) && raisingWeight(c.child)
+      case _ => false
+    })
+  }
+
+  def legacyOf(e: Expression): Expression = e.transformUp {
+    case a: Add => a.copy(evalContext = a.evalContext.copy(evalMode = EvalMode.LEGACY))
+    case s: Subtract => s.copy(evalContext = s.evalContext.copy(evalMode = EvalMode.LEGACY))
+    case m: Multiply => m.copy(evalContext = m.evalContext.copy(evalMode = EvalMode.LEGACY))
+    case d: Divide => d.copy(evalContext = d.evalContext.copy(evalMode = EvalMode.LEGACY))
+    case r: Remainder => r.copy(evalContext = r.evalContext.copy(evalMode = EvalMode.LEGACY))
+    case d: IntegralDivide => d.copy(evalContext = d.evalContext.copy(evalMode = EvalMode.LEGACY))
+    case u: UnaryMinus => u.copy(failOnError = false)
+  }
+
+  def errorFlag(e: Expression): Expression =
+    e.collect { case a: AttributeReference => a }.distinct.map(IsNotNull(_): Expression).foldLeft(IsNull(TryEval(e)): Expression)(And(_, _))
+
+  def safeCond(e: Expression): Boolean = {
+    def operand(x: Expression) = safeWeight(x) || safeGroup(x)
+    e.deterministic && (e match {
+      case _: AttributeReference | _: Literal => e.dataType == BooleanType
+      case b: BinaryComparison => b.left.dataType == b.right.dataType && operand(b.left) && operand(b.right)
+      case And(l, r) => safeCond(l) && safeCond(r)
+      case Or(l, r) => safeCond(l) && safeCond(r)
+      case Not(c) => safeCond(c)
+      case IsNull(c) => operand(c)
+      case IsNotNull(c) => operand(c)
+      case In(v, list) => operand(v) && list.forall(x => x.foldable && x.dataType == v.dataType)
+      case _ => false
+    })
+  }
+
+  def unfiltered(agg: Aggregate, j: Join, names: Map[ExprId, Attribute], nullOk: Boolean): Option[Aggregate] = {
+    val filtered = agg.aggregateExpressions.exists(_.find {
+      case ae: AggregateExpression => ae.filter.isDefined
+      case _ => false
+    }.isDefined)
+    if (!filtered) return Some(agg)
+    if (!nullOk) return None
+    def sideOf(e: Expression): Int = {
+      val r = TesseraStrategy.unname(e, names).references
+      if (r.isEmpty) -1 else if (r.subsetOf(j.left.outputSet)) 0 else if (r.subsetOf(j.right.outputSet)) 1 else 2
+    }
+    def safe(e: Expression) = safeWeight(TesseraStrategy.unname(e, names))
+    var ok = true
+    val out = agg.aggregateExpressions.map(_.transformDown {
+      case ae @ AggregateExpression(f, Complete, false, Some(p), _)
+          if (sideOf(p) == 0 || sideOf(p) == 1) && safeCond(TesseraStrategy.unname(p, names)) =>
+        val ps = sideOf(p)
+        def pick(x: Expression): Expression = CaseWhen(Seq((p, x)), None)
+        val arg = f match {
+          case c: Count if c.children == Seq(Literal(1)) => Some(pick(Literal(1)))
+          case _ if f.children.size == 1 =>
+            val x = f.children.head
+            (x, sideOf(x)) match {
+              case (_, s) if s == ps && safe(x) => Some(pick(x))
+              case (b: BinaryArithmetic, 2) if (b.isInstanceOf[Multiply] || b.isInstanceOf[Add] || b.isInstanceOf[Subtract]) &&
+                  Set(sideOf(b.left), sideOf(b.right)) == Set(0, 1) && safe(b.left) && safe(b.right) =>
+                Some(if (sideOf(b.left) == ps) b.withNewChildren(Seq(pick(b.left), b.right))
+                     else b.withNewChildren(Seq(b.left, pick(b.right))))
+              case (_, s) if (s == 0 || s == 1) && safe(x) && !f.isInstanceOf[Count] => (x.dataType match {
+                  case DoubleType => Some(Literal(1.0))
+                  case IntegerType => Some(Literal(1))
+                  case LongType => Some(Literal(1L))
+                  case _ => None
+                }).map(one => Multiply(x, pick(one)))
+              case _ => None
+            }
+          case _ => None
+        }
+        arg match {
+          case Some(a) => ae.copy(aggregateFunction = f.withNewChildren(Seq(a)).asInstanceOf[AggregateFunction], filter = None)
+          case None => ok = false; ae
+        }
+      case ae: AggregateExpression if ae.filter.isDefined => ok = false; ae
+    }.asInstanceOf[NamedExpression])
+    if (ok) Some(agg.copy(aggregateExpressions = out)) else None
+  }
+
+  def matchCross(given: Aggregate, nullOk: Boolean = false): Option[(TesseraCrossSpec, LogicalPlan, LogicalPlan,
                                           Option[(Seq[Attribute], Seq[NamedExpression])], LogicalPlan, LogicalPlan)] =
-    joinBelow(agg.child) match {
-    case Some((j, names, computed)) if j.joinType == Inner && j.condition.isDefined && agg.groupingExpressions.size >= 2 =>
+    joinBelow(given.child) match {
+    case Some((j, names, computed)) if (j.joinType == Inner || (nullOk && (j.joinType == LeftOuter || j.joinType == RightOuter))) &&
+        j.condition.isDefined =>
+      val agg = unfiltered(given, j, names, nullOk).getOrElse(return None)
+      val outer = j.joinType != Inner
+      val padSide = if (j.joinType == LeftOuter) 1 else 0
       val grouped = agg.groupingExpressions.flatMap(g => TesseraStrategy.unname(g, names).references.map(_.exprId)).toSet
       if (computed.exists(a => !grouped(a.exprId))) return None
       val onLeft = computed.filter(a => a.references.subsetOf(j.left.outputSet))
       val onRight = computed.filter(a => !onLeft.contains(a) && a.references.subsetOf(j.right.outputSet))
-      if (onLeft.size + onRight.size != computed.size || !computed.forall(a => safeGroup(a.child))) return None
-      val casts = agg.aggregateExpressions.flatMap(_.collect { case m: Multiply => Seq(m.left, m.right) }.flatten)
+      def raisingGroup(a: Alias) = nullOk && !safeGroup(a.child) &&
+        (a.child.dataType == IntegerType || a.child.dataType == LongType) && raisingWeight(a.child)
+      if (onLeft.size + onRight.size != computed.size || !computed.forall(a => safeGroup(a.child) || raisingGroup(a)))
+        return None
+      val padGroups = if (!outer) Nil else if (padSide == 1) onRight else onLeft
+      val casts = agg.aggregateExpressions.flatMap(_.collect {
+          case m: Multiply => Seq(m.left, m.right)
+          case a: Add => Seq(a.left, a.right)
+          case s: Subtract => Seq(s.left, s.right)
+        }.flatten)
         .map(e => TesseraStrategy.unname(e, names)).collect {
           case c @ Cast(a: AttributeReference, DoubleType, _, _) if isInt(a.dataType) || a.dataType.isInstanceOf[DecimalType] => c
         }
-      val castCols = casts.foldLeft(Seq.empty[(Expression, Alias)]) { (acc, c) =>
+      val avgCasts = if (!nullOk) Nil else agg.aggregateExpressions.flatMap(_.collect {
+          case AggregateExpression(a: Average, Complete, false, None, _) if a.dataType == DoubleType => a.child
+        }).map(e => TesseraStrategy.unname(e, names)).filter { e =>
+          (e.dataType == IntegerType || e.dataType == LongType) && e.references.nonEmpty &&
+          (e.references.subsetOf(j.left.outputSet) || e.references.subsetOf(j.right.outputSet)) &&
+          (e.isInstanceOf[AttributeReference] || safeWeight(e) || raisingWeight(e))
+        }.map(e => Cast(e, DoubleType))
+      val castCols = (casts ++ avgCasts).foldLeft(Seq.empty[(Expression, Alias)]) { (acc, c) =>
         if (acc.exists(_._1.semanticEquals(c))) acc else acc :+ (c -> Alias(c, "tessera_w")())
       }
       def castCol(e: Expression): Expression = castCols.find(_._1.semanticEquals(e)).map(_._2.toAttribute).getOrElse(e)
@@ -716,11 +1050,55 @@ object TesseraCross extends PredicateHelper {
         if (acc.exists(_._1.semanticEquals(e))) acc else acc :+ (e -> Alias(e, "tessera_k")())
       }.drop(castCols.size)
       def keyCol(e: Expression): Expression = keyCols.find(_._1.semanticEquals(e)).map(_._2.toAttribute).getOrElse(e)
-      val wLeft = (castCols ++ keyCols).map(_._2).filter(a => a.references.subsetOf(j.left.outputSet))
-      val wRight = (castCols ++ keyCols).map(_._2).filter(a => !wLeft.contains(a) && a.references.subsetOf(j.right.outputSet))
-      val l = if (onLeft.isEmpty && wLeft.isEmpty) j.left else Project(j.left.output ++ onLeft ++ wLeft, j.left)
-      val r = if (onRight.isEmpty && wRight.isEmpty) j.right else Project(j.right.output ++ onRight ++ wRight, j.right)
-      def pos(e: Expression): Option[(Int, Int)] = e match {
+      val padded = if (!outer) AttributeSet.empty else if (padSide == 1) j.right.outputSet else j.left.outputSet
+      def padValue(e: Expression): Option[Any] =
+        scala.util.Try(e.transform { case a: AttributeReference => Literal(null, a.dataType) }.eval()).toOption
+      if (padGroups.exists(a => padValue(a.child).isEmpty)) return None
+      def computedWeights(e: Expression, top: Boolean = false): Seq[Expression] = e match {
+        case _: AttributeReference | _: Literal => Nil
+        case c: Cast if castCols.exists(_._1.semanticEquals(c)) => Nil
+        case _ if e.references.nonEmpty &&
+            ((e.dataType == IntegerType || e.dataType == LongType || e.dataType == DoubleType) &&
+              (safeWeight(e) || raisingWeight(e)) || top && safeString(e)) &&
+            (e.references.subsetOf(j.left.outputSet) || e.references.subsetOf(j.right.outputSet)) &&
+            (!e.references.subsetOf(padded) || padValue(e).isDefined) => Seq(e)
+        case _ => e.children.flatMap(computedWeights(_))
+      }
+      val weightCols = agg.aggregateExpressions.flatMap(_.collect {
+          case AggregateExpression(f @ (_: Sum | _: Average | _: Min | _: Max), Complete, false, None, _) => f.children.head
+          case AggregateExpression(c: Count, Complete, _, None, _) if c.children.size == 1 => c.children.head
+        }).map(e => TesseraStrategy.unname(e, names)).flatMap(computedWeights(_, top = true))
+        .foldLeft(castCols ++ keyCols) { (acc, e) =>
+          if (acc.exists(_._1.semanticEquals(e))) acc else acc :+ (e -> Alias(e, "tessera_v")())
+        }.drop(castCols.size + keyCols.size)
+      def weightCol(e: Expression): Expression = weightCols.find(_._1.semanticEquals(e)).map(_._2.toAttribute).getOrElse(e)
+      val raising = weightCols.filter { case (e, _) => !safeWeight(e) && !safeString(e) } ++
+        computed.filter(raisingGroup).map(a => a.child -> a) ++
+        castCols.collect { case (Cast(e, DoubleType, _, _), a) if !e.isInstanceOf[AttributeReference] && !safeWeight(e) => e -> a }
+      val errCols = raising.map(_._1).foldLeft(Seq.empty[Expression]) { (acc, e) =>
+        if (acc.exists(_.semanticEquals(e))) acc else acc :+ e
+      }.map(e => e -> Alias(errorFlag(e), "tessera_err")())
+      def unraised(a: Alias): Alias =
+        raising.find(_._2 eq a).map(_ => Alias(legacyOf(a.child), a.name)(exprId = a.exprId)).getOrElse(a)
+      val wLeft = (castCols ++ keyCols ++ weightCols ++ errCols).map(_._2).filter(a => a.references.subsetOf(j.left.outputSet))
+      val wRight = (castCols ++ keyCols ++ weightCols ++ errCols).map(_._2)
+        .filter(a => !wLeft.contains(a) && a.references.subsetOf(j.right.outputSet))
+      val scalar = agg.groupingExpressions.isEmpty
+      val gRefs = agg.groupingExpressions.map(g => TesseraStrategy.unname(g, names).references)
+      val leftSet = j.left.outputSet ++ AttributeSet(onLeft.map(_.toAttribute))
+      val rightSet = j.right.outputSet ++ AttributeSet(onRight.map(_.toAttribute))
+      val (gLeft, gRight) = (gRefs.exists(r => r.nonEmpty && r.subsetOf(leftSet)), gRefs.exists(r => r.nonEmpty && r.subsetOf(rightSet)))
+      if (!gLeft && !gRight && !scalar) return None
+      val one = Alias(Literal(0L), "tessera_one")()
+      val oneR = Alias(Literal(0L), "tessera_one")()
+      val (oneLeft, oneRight) = if (gLeft && gRight) (Nil, Nil) else if (gLeft) (Nil, Seq(one))
+                                else if (gRight) (Seq(one), Nil) else (Seq(one), Seq(oneR))
+      def isOne(a: Attribute) = a.exprId == one.exprId || a.exprId == oneR.exprId
+      val l = if (onLeft.isEmpty && wLeft.isEmpty && oneLeft.isEmpty) j.left
+              else Project(j.left.output ++ (onLeft ++ wLeft).map(unraised) ++ oneLeft, j.left)
+      val r = if (onRight.isEmpty && wRight.isEmpty && oneRight.isEmpty) j.right
+              else Project(j.right.output ++ (onRight ++ wRight).map(unraised) ++ oneRight, j.right)
+      def pos(e: Expression): Option[(Int, Int)] = weightCol(e) match {
         case a: AttributeReference =>
           val i = l.output.indexWhere(_.exprId == a.exprId)
           val k = r.output.indexWhere(_.exprId == a.exprId)
@@ -729,11 +1107,17 @@ object TesseraCross extends PredicateHelper {
       }
       val gs = agg.groupingExpressions.map(g => pos(TesseraStrategy.unname(g, names)))
       if (gs.exists(_.isEmpty)) return None
-      val sx = gs.head.get._2
+      val sx = if (outer) 1 - padSide else gs.headOption.map(_.get._2).getOrElse(0)
       val (xp, yp) = if (sx == 0) (l, r) else (r, l)
-      val xIdx = gs.flatten.filter(_._2 == sx).map(_._1).distinct
-      val yIdx = gs.flatten.filter(_._2 != sx).map(_._1).distinct
-      if (yIdx.isEmpty) return None
+      def errIn(p: LogicalPlan): Seq[(Int, Expression)] = errCols.flatMap { case (e, a) =>
+        val i = p.output.indexWhere(_.exprId == a.exprId)
+        if (i >= 0) Some((i, e)) else None
+      }
+      val (errX, errY) = (errIn(xp), errIn(yp))
+      def oneIn(p: LogicalPlan) = Seq(p.output.indexWhere(isOne))
+      val xIdx = Some(gs.flatten.filter(_._2 == sx).map(_._1).distinct).filter(_.nonEmpty).getOrElse(oneIn(xp))
+      val yIdx = Some(gs.flatten.filter(_._2 != sx).map(_._1).distinct).filter(_.nonEmpty).getOrElse(oneIn(yp))
+      if (xIdx.contains(-1) || yIdx.contains(-1)) return None
       def sides(a: Expression, b: Expression): Option[(Int, Int, Boolean)] = (pos(a), pos(b)) match {
         case (Some((i, s)), Some((k, t))) if s != t => Some(if (s == sx) (i, k, true) else (k, i, false))
         case _ => None
@@ -744,10 +1128,24 @@ object TesseraCross extends PredicateHelper {
         case Cast(a: AttributeReference, t, _, _) if isInt(a.dataType) && isInt(t) && t.defaultSize >= a.dataType.defaultSize => a
         case _ => e
       }
+      val rowOps = scala.collection.mutable.ArrayBuffer[Int]()
+      val rowX = scala.collection.mutable.ArrayBuffer[Int]()
+      val rowY = scala.collection.mutable.ArrayBuffer[Int]()
       def filter(a: Expression, b: Expression, op: Int): Unit = sides(widened(a), widened(b)) match {
-        case Some((i, k, leftX)) if xIdx.contains(i) && yIdx.contains(k) =>
+        case Some((i, k, leftX)) =>
           val o = if (leftX) op else op match { case 0 => 2; case 1 => 3; case 2 => 0; case 3 => 1; case o => o }
-          filters += ((xIdx.indexOf(i), yIdx.indexOf(k), o))
+          if (!outer && xIdx.contains(i) && yIdx.contains(k)) filters += ((xIdx.indexOf(i), yIdx.indexOf(k), o))
+          else {
+            val (tx, ty) = (xp.output(i).dataType, yp.output(k).dataType)
+            val fl = (tx == DoubleType || tx == FloatType) && tx == ty
+            def narrow(t: DataType) = t == IntegerType || t == ShortType || t == ByteType
+            if (!nullOk || o > 5 || (o == 5 && !(narrow(tx) && narrow(ty))) || rowOps.size == 4 ||
+                !((isInt(tx) && isInt(ty)) || (isTemporal(tx) && tx == ty) || fl))
+              throw new NoSuchElementException
+            rowOps += o + 1
+            rowX += i
+            rowY += k
+          }
         case _ => throw new NoSuchElementException
       }
       try {
@@ -774,7 +1172,7 @@ object TesseraCross extends PredicateHelper {
       val yTypes = yIdx.map(yp.output(_).dataType)
       if (!xIdx.forall(i => isKey(xp.output(i).dataType)) || !yIdx.forall(i => isKey(yp.output(i).dataType))) return None
       val xNull = xIdx.map(i => !notNull(xp, xp.output(i)))
-      val yNull = yIdx.map(i => !notNull(yp, yp.output(i)))
+      val yNull = yIdx.map(i => outer || !notNull(yp, yp.output(i)))
       if (filters.exists { case (xi, yi, op) => !comparable(xTypes(xi), yTypes(yi)) || (isTextKey(xTypes(xi)) && op < 4) }) return None
       var vIdx = -1
       var wIdx = -1
@@ -799,7 +1197,7 @@ object TesseraCross extends PredicateHelper {
       var argOf: Option[Expression] = None
       def arg(child: Expression, prodOk: (Multiply, DataType, DataType) => Boolean, colOk: DataType => Boolean,
               colAnsi: Boolean): Boolean = argOf.forall(_.semanticEquals(child)) && {
-        val ok = child match {
+        val ok = weightCol(child) match {
           case m: Multiply =>
             (pos(castCol(m.left)), pos(castCol(m.right))) match {
               case (Some((i, a)), Some((k, b))) if a != b =>
@@ -851,7 +1249,7 @@ object TesseraCross extends PredicateHelper {
       def partsOf(e: Expression): Seq[Expression] = e match {
         case a: AttributeReference => Seq(a)
         case ae: AggregateExpression => Seq(ae)
-        case l: Literal => Nil
+        case _: Literal => Nil
         case other => other.children.flatMap(partsOf)
       }
       val project = outs.exists(o => !o.isInstanceOf[AttributeReference] && !o.isInstanceOf[AggregateExpression])
@@ -868,6 +1266,10 @@ object TesseraCross extends PredicateHelper {
       val manyTypes = ArrayBuffer[(Seq[DataType], Seq[DataType])]()
       var manyNull = false
       val manyAvgs = ArrayBuffer[(Expression, Int)]()
+      val manyOpOf = scala.collection.mutable.Map[Int, Int]()
+      val manyDecOf = scala.collection.mutable.Map[Int, (Int, Int)]()
+      val manyPowOf = scala.collection.mutable.Map[Int, (Seq[Int], Seq[Int])]()
+      val manyStats = ArrayBuffer[(Expression, (Int, Seq[Int], Expression))]()
       def factor(e: Expression): Option[Seq[(Int, Int)]] = pos(castCol(e)).filter { case (i, side) =>
         val p = if (side == sx) xp else yp
         p.output(i).dataType == DoubleType && (notNull(p, p.output(i)) || nullOk && { manyNull = true; true })
@@ -884,7 +1286,46 @@ object TesseraCross extends PredicateHelper {
         case m: Multiply if m.dataType == DoubleType =>
           for (a <- chain(m.left); b <- chain(m.right) if (a.head._2 == sx) != (b.head._2 == sx)) yield a ++ b
         case _ => None
-      })
+      }).orElse(factor(e))
+      val manyCombineOf = scala.collection.mutable.Map[Int, Int]()
+      val manyDistinctOf = scala.collection.mutable.Map[Int, Int]()
+      def combineOf(e: Expression): Option[(Seq[(Int, Int)], Int, Int)] = {
+        val (lhs, rhs, plus, ansiOp) = e match {
+          case a: Add => (a.left, a.right, true, a.evalContext.evalMode == EvalMode.ANSI)
+          case s: Subtract => (s.left, s.right, false, s.evalContext.evalMode == EvalMode.ANSI)
+          case _ => return None
+        }
+        val t = e.dataType
+        val double = t == DoubleType
+        if (!nullOk || !(double || (ansiOp && (t == LongType || t == IntegerType)))) return None
+        def operand(o: Expression) = if (double) castCol(o) else widened(o)
+        (pos(operand(lhs)), pos(operand(rhs))) match {
+          case (Some(a), Some(b)) if (a._2 == sx) != (b._2 == sx) =>
+            def col(f: (Int, Int)) = { val p = if (f._2 == sx) xp else yp; (p, p.output(f._1)) }
+            if (Seq(a, b).exists { f => val ct = col(f)._2.dataType
+                  ct != t && !(t == LongType && ct == IntegerType) }) return None
+            if (Seq(a, b).exists { f => val (p, c) = col(f); !notNull(p, c) }) manyNull = true
+            Some((Seq(a, b), if (double) 0 else if (t == LongType) 64 else 32, if (plus) 1 else if (a._2 == sx) 2 else 3))
+          case _ => None
+        }
+      }
+      def decFactors(e: Expression): Option[Seq[(Int, Int)]] = {
+        def decCol(c: Expression): Option[(Int, Int)] = pos(c).filter { case (i, side) =>
+          isDec18((if (side == sx) xp else yp).output(i).dataType)
+        }
+        def dp(t: DataType) = t.asInstanceOf[DecimalType].precision
+        def ds(t: DataType) = t.asInstanceOf[DecimalType].scale
+        e match {
+          case m: Multiply if isDec18(m.left.dataType) && isDec18(m.right.dataType) &&
+              m.dataType == DecimalType(dp(m.left.dataType) + dp(m.right.dataType) + 1, ds(m.left.dataType) + ds(m.right.dataType)) =>
+            (decCol(m.left), decCol(m.right)) match {
+              case (Some(a), Some(b)) if (a._2 == sx) != (b._2 == sx) => Some(Seq(a, b))
+              case _ => None
+            }
+          case c if isDec18(c.dataType) => decCol(c).map(Seq(_))
+          case _ => None
+        }
+      }
       if (differ) for (inner <- parts) {
         pos(inner) match {
           case Some((i, s)) if s == sx && xIdx.contains(i) => kinds += ((0, xIdx.indexOf(i)))
@@ -894,29 +1335,148 @@ object TesseraCross extends PredicateHelper {
             inner match {
               case ae: AggregateExpression if countAgg.exists(_.semanticEquals(ae)) => kinds += ((2, 0))
               case AggregateExpression(c: Count, Complete, false, None, _) if countAgg.isEmpty && c.children.size == 1 &&
-                  TesseraStrategy.countsAll(c.children.head, l, r) =>
+                  TesseraStrategy.countsAll(c.children.head, l, r) &&
+                  !(outer && pos(c.children.head).exists(_._2 != sx)) =>
                 countAgg = Some(inner)
                 kinds += ((2, 0))
               case ae: AggregateExpression if manyAvgs.exists(_._1.semanticEquals(ae)) =>
                 kinds += ((6, manyAvgs.find(_._1.semanticEquals(ae)).get._2))
               case ae @ AggregateExpression(a: Average, Complete, false, None, _)
-                  if nullOk && a.child.dataType == DoubleType && a.dataType == DoubleType =>
-                factors(a.child) match {
+                  if nullOk && a.evalMode == EvalMode.ANSI && a.child.dataType.isInstanceOf[DecimalType] &&
+                    a.dataType.isInstanceOf[DecimalType] =>
+                val at = a.child.dataType.asInstanceOf[DecimalType]
+                decFactors(a.child) match {
                   case Some(fs) =>
                     val (xf, yf) = fs.partition(_._2 == sx)
+                    def typ(c: (Int, Int)) = (if (c._2 == sx) xp else yp).output(c._1).dataType
                     for (count <- Seq(false, true)) {
                       manySums += ((xf.map(_._1), yf.map(_._1)))
                       manyCount += count
-                      manyBits += 0
-                      manyTypes += ((Nil, Nil))
+                      manyBits += (if (count) 0 else 1)
+                      manyTypes += (if (count) (Nil, Nil) else (xf.map(typ), yf.map(typ)))
                       manyAggs += Literal(count)
                     }
+                    manyNull = manyNull || fs.exists { c =>
+                      val p = if (c._2 == sx) xp else yp
+                      !notNull(p, p.output(c._1))
+                    }
+                    manyDecOf(manySums.size - 2) = (at.scale, math.min(38, at.precision + 10))
+                    manyAvgs += ((ae, manySums.size - 2))
+                    kinds += ((6, manySums.size - 2))
+                  case _ => return None
+                }
+              case ae @ AggregateExpression(a: Average, Complete, false, None, _)
+                  if nullOk && (a.child.dataType == DoubleType || a.child.dataType == IntegerType ||
+                    a.child.dataType == LongType) && a.dataType == DoubleType =>
+                val comb = combineOf(a.child)
+                comb.map(_._1).orElse(factors(if (a.child.dataType == DoubleType) a.child else Cast(a.child, DoubleType))) match {
+                  case Some(fs) =>
+                    val (xf, yf) = fs.partition(_._2 == sx)
+                    val bits = comb.map(_._2).getOrElse(0)
+                    def typ(f: (Int, Int)) = (if (f._2 == sx) xp else yp).output(f._1).dataType
+                    for (count <- Seq(false, true)) {
+                      manySums += ((xf.map(_._1), yf.map(_._1)))
+                      manyCount += count
+                      manyBits += (if (count) 0 else bits)
+                      manyTypes += (if (!count && bits > 0) (xf.map(typ), yf.map(typ)) else (Nil, Nil))
+                      manyAggs += Literal(count)
+                    }
+                    comb.foreach(c => manyCombineOf(manySums.size - 2) = c._3)
                     manyAvgs += ((ae, manySums.size - 2))
                     kinds += ((6, manySums.size - 2))
                   case None => return None
                 }
+              case ae: AggregateExpression if manyStats.exists(_._1.semanticEquals(ae)) =>
+                kinds += ((7, manyStats.indexWhere(_._1.semanticEquals(ae))))
+              case ae @ AggregateExpression(f, Complete, false, None, _) if nullOk && TesseraCross.statOp(f) > 0 =>
+                val op = TesseraCross.statOp(f)
+                def arg(e: Expression): Option[(Int, Int)] = e match {
+                  case c: Cast if c.dataType == DoubleType => pos(c.child).filter { case (i, side) =>
+                    val t = (if (side == sx) xp else yp).output(i).dataType
+                    (t == IntegerType || t == ShortType || t == ByteType) && t == c.child.dataType
+                  }
+                  case _ => None
+                }
+                val as = f.children.map(arg)
+                if (as.exists(_.isEmpty)) return None
+                val cs = as.map(_.get)
+                val zero = if (op != 7) null else f.asInstanceOf[Corr].evaluateExpression.collectFirst {
+                  case d: Divide => d.withNewChildren(Seq(Literal(0.0), Literal(0.0)))
+                }.getOrElse(return None)
+                val fs = cs.distinct
+                val (xf, yf) = fs.partition(_._2 == sx)
+                def typ(c: (Int, Int)) = (if (c._2 == sx) xp else yp).output(c._1).dataType
+                def power(c: (Int, Int), ex: Int, ey: Int) =
+                  (if (c == cs.head) ex else 0) + (if (cs.size > 1 && c == cs(1)) ey else 0)
+                val terms = if (op <= 4) Seq((1, 0), (2, 0)) else Seq((1, 0), (2, 0), (0, 1), (0, 2), (1, 1))
+                val at = for ((ex, ey) <- terms) yield {
+                  manySums += ((xf.map(_._1), yf.map(_._1)))
+                  manyCount += false
+                  manyBits += 1
+                  manyTypes += ((xf.map(typ), yf.map(typ)))
+                  manyAggs += Literal(false)
+                  manyPowOf(manySums.size - 1) = (xf.map(power(_, ex, ey)), yf.map(power(_, ex, ey)))
+                  manySums.size - 1
+                }
+                manySums += ((xf.map(_._1), yf.map(_._1)))
+                manyCount += true
+                manyBits += 0
+                manyTypes += ((Nil, Nil))
+                manyAggs += Literal(true)
+                manyNull = manyNull || fs.exists { c =>
+                  val p = if (c._2 == sx) xp else yp
+                  !notNull(p, p.output(c._1))
+                }
+                manyStats += ((ae, (op, (if (op <= 4) at ++ Seq(-1, -1, -1) else at) :+ (manySums.size - 1), zero)))
+                kinds += ((7, manyStats.size - 1))
               case ae: AggregateExpression if manyAggs.exists(_.semanticEquals(ae)) =>
                 kinds += ((5, manyAggs.indexWhere(_.semanticEquals(ae))))
+              case ae @ AggregateExpression(f, Complete, false, None, _)
+                  if nullOk && (f.isInstanceOf[Min] || f.isInstanceOf[Max]) =>
+                val child = f.children.head
+                def intCol(e: Expression): Option[(Int, Int)] = pos(e).filter { case (i, side) =>
+                  val t = (if (side == sx) xp else yp).output(i).dataType
+                  t == LongType || t == IntegerType
+                }
+                val comb = combineOf(child)
+                val cols: Option[(Seq[(Int, Int)], Int)] = if (comb.isDefined) comb.map(c => (c._1, c._2)) else child match {
+                  case d if d.dataType == DoubleType => factors(d).map(fs => (fs, 0))
+                  case m: Multiply if m.evalContext.evalMode == EvalMode.ANSI && (m.dataType == LongType || m.dataType == IntegerType) &&
+                      m.left.dataType == m.dataType && m.right.dataType == m.dataType =>
+                    (intCol(m.left), intCol(m.right)) match {
+                      case (Some(a), Some(b)) if (a._2 == sx) != (b._2 == sx) => Some((Seq(a, b), if (m.dataType == LongType) 64 else 32))
+                      case _ => None
+                    }
+                  case c if c.dataType == LongType || c.dataType == IntegerType => intCol(c).map(a => (Seq(a), 1))
+                  case c if isTemporal(c.dataType) =>
+                    pos(c).filter { case (i, side) => (if (side == sx) xp else yp).output(i).dataType == c.dataType }
+                      .map(a => (Seq(a), 1))
+                  case c if isDec18(c.dataType) =>
+                    pos(c).filter { case (i, side) => (if (side == sx) xp else yp).output(i).dataType == c.dataType }
+                      .map(a => (Seq(a), 1))
+                  case c if c.dataType == StringType =>
+                    pos(c).filter { case (i, side) => (if (side == sx) xp else yp).output(i).dataType == StringType }
+                      .map(a => (Seq(a), 1))
+                  case _ => None
+                }
+                cols match {
+                  case Some((fs, bits)) =>
+                    val (xf, yf) = fs.partition(_._2 == sx)
+                    def typ(f: (Int, Int)) = (if (f._2 == sx) xp else yp).output(f._1).dataType
+                    manySums += ((xf.map(_._1), yf.map(_._1)))
+                    manyCount += false
+                    manyBits += bits
+                    manyTypes += (if (bits > 0) (xf.map(typ), yf.map(typ)) else (Nil, Nil))
+                    if (bits > 0) manyNull = manyNull || fs.exists { f =>
+                      val p = if (f._2 == sx) xp else yp
+                      !notNull(p, p.output(f._1))
+                    }
+                    manyOpOf(manySums.size - 1) = if (f.isInstanceOf[Min]) 1 else 2
+                    comb.foreach(c => manyCombineOf(manySums.size - 1) = c._3)
+                    manyAggs += ae
+                    kinds += ((5, manySums.size - 1))
+                  case None => return None
+                }
               case ae @ AggregateExpression(c: Count, Complete, false, None, _) if nullOk && c.children.size == 1 =>
                 pos(c.children.head) match {
                   case Some((i, side)) =>
@@ -935,12 +1495,13 @@ object TesseraCross extends PredicateHelper {
                   val t = (if (side == sx) xp else yp).output(i).dataType
                   t == LongType || t == IntegerType
                 }
-                val cols: Option[(Seq[(Int, Int)], Int)] = f.child match {
+                val comb = combineOf(f.child)
+                val cols: Option[(Seq[(Int, Int)], Int)] = if (comb.isDefined) comb.map(c => (c._1, c._2)) else f.child match {
                   case m: Multiply if m.evalContext.evalMode == EvalMode.ANSI && (m.dataType == LongType || m.dataType == IntegerType) &&
                       m.left.dataType == m.dataType && m.right.dataType == m.dataType =>
                     (intCol(m.left), intCol(m.right)) match {
                       case (Some(a), Some(b)) if (a._2 == sx) != (b._2 == sx) => Some((Seq(a, b), if (m.dataType == LongType) 64 else 32))
-                      case _ => None
+                      case _ => intCol(m).map(a => (Seq(a), 1))
                     }
                   case Cast(c, LongType, _, _) if c.dataType == IntegerType => intCol(c).map(a => (Seq(a), 1))
                   case c if c.dataType == LongType || c.dataType == IntegerType => intCol(c).map(a => (Seq(a), 1))
@@ -958,18 +1519,85 @@ object TesseraCross extends PredicateHelper {
                       val p = if (f._2 == sx) xp else yp
                       !notNull(p, p.output(f._1))
                     }
+                    comb.foreach(c => manyCombineOf(manySums.size - 1) = c._3)
                     manyAggs += ae
                     kinds += ((5, manySums.size - 1))
                   case None => return None
                 }
+              case ae @ AggregateExpression(f: Sum, Complete, false, None, _)
+                  if nullOk && f.evalContext.evalMode == EvalMode.ANSI && f.dataType.isInstanceOf[DecimalType] =>
+                def dp(t: DataType) = t.asInstanceOf[DecimalType].precision
+                def ds(t: DataType) = t.asInstanceOf[DecimalType].scale
+                val cols = decFactors(f.child)
+                val at = f.child.dataType
+                cols match {
+                  case Some(fs) if dp(at) <= 38 && f.dataType == DecimalType(math.min(38, dp(at) + 10), ds(at)) =>
+                    val (xf, yf) = fs.partition(_._2 == sx)
+                    def typ(c: (Int, Int)) = (if (c._2 == sx) xp else yp).output(c._1).dataType
+                    manySums += ((xf.map(_._1), yf.map(_._1)))
+                    manyCount += false
+                    manyBits += 1
+                    manyTypes += ((xf.map(typ), yf.map(typ)))
+                    manyNull = manyNull || fs.exists { c =>
+                      val p = if (c._2 == sx) xp else yp
+                      !notNull(p, p.output(c._1))
+                    }
+                    manyDecOf(manySums.size - 1) = (ds(at), dp(f.dataType))
+                    manyAggs += ae
+                    kinds += ((5, manySums.size - 1))
+                  case _ => return None
+                }
               case ae @ AggregateExpression(f: Sum, Complete, false, None, _) if f.dataType == DoubleType =>
-                factors(f.child) match {
+                val comb = combineOf(f.child)
+                comb.map(_._1).orElse(factors(f.child)) match {
                   case Some(fs) =>
                     val (xf, yf) = fs.partition(_._2 == sx)
                     manySums += ((xf.map(_._1), yf.map(_._1)))
                     manyCount += false
                     manyBits += 0
                     manyTypes += ((Nil, Nil))
+                    comb.foreach(c => manyCombineOf(manySums.size - 1) = c._3)
+                    manyAggs += ae
+                    kinds += ((5, manySums.size - 1))
+                  case None => return None
+                }
+              case ae @ AggregateExpression(c: Count, Complete, true, None, _) if nullOk && c.children.size == 1 =>
+                pos(c.children.head) match {
+                  case Some((i, side)) =>
+                    val p = if (side == sx) xp else yp
+                    val t = p.output(i).dataType
+                    if (t != LongType && t != IntegerType && t != DoubleType && t != FloatType && !isTemporal(t) && !isDec18(t) &&
+                        t != StringType) return None
+                    manySums += (if (side == sx) (Seq(i), Nil) else (Nil, Seq(i)))
+                    manyCount += false
+                    manyBits += 1
+                    manyTypes += (if (side == sx) (Seq(t), Nil) else (Nil, Seq(t)))
+                    manyNull = manyNull || !notNull(p, p.output(i))
+                    manyDistinctOf(manySums.size - 1) = if (side == sx) 1 else 2
+                    manyAggs += ae
+                    kinds += ((5, manySums.size - 1))
+                  case None => return None
+                }
+              case ae @ AggregateExpression(f: Sum, Complete, true, None, _)
+                  if nullOk && f.evalContext.evalMode == EvalMode.ANSI =>
+                val col = f.child match {
+                  case Cast(c, LongType, _, _) if c.dataType == IntegerType => pos(c)
+                  case c => pos(c)
+                }
+                col match {
+                  case Some((i, side)) =>
+                    val p = if (side == sx) xp else yp
+                    val t = p.output(i).dataType
+                    val dec = isDec18(t) && f.dataType == DecimalType(t.asInstanceOf[DecimalType].precision + 10,
+                      t.asInstanceOf[DecimalType].scale)
+                    if (!(t == IntegerType && f.dataType == LongType) && !dec) return None
+                    manySums += (if (side == sx) (Seq(i), Nil) else (Nil, Seq(i)))
+                    manyCount += false
+                    manyBits += 1
+                    manyTypes += (if (side == sx) (Seq(t), Nil) else (Nil, Seq(t)))
+                    manyNull = manyNull || !notNull(p, p.output(i))
+                    manyDistinctOf(manySums.size - 1) = (if (side == sx) 1 else 2) + 4
+                    if (dec) manyDecOf(manySums.size - 1) = (t.asInstanceOf[DecimalType].scale, f.dataType.asInstanceOf[DecimalType].precision)
                     manyAggs += ae
                     kinds += ((5, manySums.size - 1))
                   case None => return None
@@ -992,7 +1620,8 @@ object TesseraCross extends PredicateHelper {
                 countAgg = Some(inner)
                 kinds += ((2, 0))
               case AggregateExpression(c: Count, Complete, false, None, _) if countAgg.isEmpty && c.children.size == 1 &&
-                  TesseraStrategy.countsAll(c.children.head, l, r) =>
+                  TesseraStrategy.countsAll(c.children.head, l, r) &&
+                  !(outer && pos(c.children.head).exists(_._2 != sx)) =>
                 countAgg = Some(inner)
                 kinds += ((2, 0))
               case ae: AggregateExpression if avgAgg.exists(_.semanticEquals(ae)) => kinds += ((4, 0))
@@ -1028,7 +1657,7 @@ object TesseraCross extends PredicateHelper {
         if (sumType != LongType && sumType != DoubleType && !(dec && sumType.isInstanceOf[DecimalType])) return None
       }
       if (aggType != LongType && aggType != DoubleType && !(dec && aggType.isInstanceOf[DecimalType])) return None
-      val symmetric = !differ && TesseraStrategy.sameInput(xp, yp) && kx == ky && xIdx == yIdx && xNull == yNull &&
+      val symmetric = !differ && errCols.isEmpty && TesseraStrategy.sameInput(xp, yp) && kx == ky && xIdx == yIdx && xNull == yNull &&
         (if (hasValue) vIdx >= 0 && vIdx == wIdx else true)
       if (SQLConf.get.getConfString("spark.tessera.verbose", "false").toBoolean) {
         System.err.println(s"tessera: general form: same input ${TesseraStrategy.sameInput(xp, yp)}, keys $kx / $ky, " +
@@ -1053,15 +1682,56 @@ object TesseraCross extends PredicateHelper {
         }
         Some((internal, list))
       }
-      if (nullOk && !manyNull) return None
-      if (manyNull && manySums.size > 64) return None
+      if (hasValue && errCols.nonEmpty) return None
+      if (outer || rowOps.nonEmpty || errCols.nonEmpty) {
+        if (manySums.isEmpty) {
+          manySums += ((Nil, Nil))
+          manyCount += true
+          manyBits += 0
+          manyTypes += ((Nil, Nil))
+          manyAggs += Literal(true)
+          manyNull = true
+        }
+        manyNull = manyNull || outer
+      }
+      if (nullOk && !manyNull && manyOpOf.isEmpty && rowOps.isEmpty && manyCombineOf.isEmpty && manyDistinctOf.isEmpty &&
+          errCols.isEmpty && manyStats.isEmpty) return None
+      if ((manyNull || manyDistinctOf.nonEmpty) && manySums.size > 64) return None
+      if (errCols.nonEmpty && (manySums.isEmpty || manySums.size > 63)) return None
+      val padAt: Map[Int, Any] = if (!outer) Map.empty else weightCols.flatMap { case (e, a) =>
+        val i = yp.output.indexWhere(_.exprId == a.exprId)
+        if (i >= 0 && e.references.subsetOf(padded)) padValue(e).filter(_ != null).map(i -> _) else None
+      }.toMap
+      def padDouble(v: Any): Double = v match { case d: Double => d; case i: Int => i.toDouble; case l: Long => l.toDouble }
+      def padLong(v: Any): Long = v match { case i: Int => i.toLong; case l: Long => l; case _ => 1L }
+      val outerGiven = manySums.indices.map(m => outer && manySums(m)._2.nonEmpty && manySums(m)._2.forall(padAt.contains))
+      if (manyDistinctOf.exists { case (m, _) => outerGiven(m) }) return None
+      if (manyDecOf.exists { case (m, _) => outerGiven(m) }) return None
+      if (manyPowOf.keys.exists(outerGiven)) return None
+      val outerNull = manySums.indices.filter(m => manySums(m)._2.nonEmpty && !outerGiven(m))
+        .foldLeft(0L)((acc, m) => acc | (1L << m))
+      val outerV = if (!outerGiven.contains(true)) Nil else manySums.indices.map { m =>
+        if (!outerGiven(m) || manyCount(m)) 1.0 else manySums(m)._2.map(i => padDouble(padAt(i))).product }
+      val outerIV = if (!outerGiven.contains(true)) Nil else manySums.indices.map { m =>
+        if (!outerGiven(m) || manyCount(m)) 1L else padLong(padAt(manySums(m)._2.last)) }
       val spec = TesseraCrossSpec(kinds.toSeq, kx.toSeq, ky.toSeq, kxTypes, kyTypes, xIdx, yIdx, xTypes, yTypes, vIdx, wIdx,
         if (vIdx >= 0) xp.output(vIdx).dataType else if (wIdx >= 0) yp.output(wIdx).dataType else NullType,
         if (wIdx >= 0) yp.output(wIdx).dataType else if (vIdx >= 0) xp.output(vIdx).dataType else NullType,
         aggType, hasValue, vInt = hasValue && vInt, ansi = ansi, distinctKeys = distinct, filters = filters.toSeq,
         two = two, sumType = sumType, symmetric = symmetric, sumCheck = sumAgg.isDefined, dec = dec, decScale = decScale,
         avgAnsi = avgAnsi, decArgPrec = decArgPrec, xNull = xNull, yNull = yNull, manySums = manySums.toSeq,
-        manyNull = manyNull, manyCount = manyCount.toSeq, manyBits = manyBits.toSeq, manyTypes = manyTypes.toSeq)
+        manyNull = manyNull, manyCount = manyCount.toSeq, manyBits = manyBits.toSeq, manyTypes = manyTypes.toSeq,
+        manyOps = if (manyOpOf.isEmpty) Nil else manySums.indices.map(i => manyOpOf.getOrElse(i, 0)),
+        manyCombine = if (manyCombineOf.isEmpty) Nil else manySums.indices.map(i => manyCombineOf.getOrElse(i, 0)),
+        manyDistinct = if (manyDistinctOf.isEmpty) Nil else manySums.indices.map(i => manyDistinctOf.getOrElse(i, 0)), outer = outer,
+        rowOps = rowOps.toSeq, rowX = rowX.toSeq, rowY = rowY.toSeq, manyOuterNull = outerNull, manyOuterV = outerV, manyOuterIV = outerIV,
+        yOuter = if (!outer) Nil else yIdx.map { i =>
+          padGroups.find(_.exprId == yp.output(i).exprId).flatMap(a => padValue(a.child))
+            .orElse(if (isOne(yp.output(i))) Some(0L) else None).orNull
+        }, rowErrX = errX.map(_._1), rowErrY = errY.map(_._1), raiseX = errX.map(_._2), raiseY = errY.map(_._2), scalar = scalar,
+        manyDec = if (manyDecOf.isEmpty) Nil else manySums.indices.map(i => manyDecOf.getOrElse(i, (-1, 0))),
+        manyPow = if (manyPowOf.isEmpty) Nil else manySums.indices.map(i => manyPowOf.getOrElse(i, (Nil, Nil))),
+        manyStat = manyStats.map(_._2).toSeq)
       if (manyBits.exists(_ > 0) && filters.nonEmpty && (filters.size != 1 || spec.xDict || spec.yDict)) return None
       Some((spec, xp, yp, proj, if (sx == 0) j.left else j.right, if (sx == 0) j.right else j.left))
     case _ => None
@@ -1070,7 +1740,9 @@ object TesseraCross extends PredicateHelper {
   def collect(plan: SparkPlan, kIdx: Seq[Int], kTypes: Seq[DataType], gIdx: Seq[Int], gTypes: Seq[DataType], vIdx: Int,
               vType: DataType, hasValue: Boolean, vInt: Boolean, gNull: Seq[Boolean],
               many: Seq[Seq[Int]] = Nil, manyNull: Boolean = false, manyCount: Seq[Boolean] = Nil,
-              manyIsInt: Seq[Boolean] = Nil, manyTypes: Seq[Seq[DataType]] = Nil): Array[TesseraPart] = {
+              manyIsInt: Seq[Boolean] = Nil, manyTypes: Seq[Seq[DataType]] = Nil,
+              keepNullKeys: Boolean = false, fIdx: Seq[Int] = Nil, fType: Seq[DataType] = Nil,
+              errIdx: Seq[Int] = Nil, fDist: Seq[Boolean] = Nil, manyPow: Seq[Seq[Int]] = Nil): Array[TesseraPart] = {
     val kBytes = !(kIdx.size == 1 && heldAsLong(kTypes.head))
     val gBytes = !(gIdx.size == 1 && heldAsLong(gTypes.head)) || gNull.contains(true)
     val gTuple = gIdx.size > 1 || gNull.contains(true)
@@ -1084,6 +1756,10 @@ object TesseraCross extends PredicateHelper {
       val kb = new ByteArrayOutputStream(); val xb = new ByteArrayOutputStream()
       val ko = new ArrayBuilder.ofInt; val xo = new ArrayBuilder.ofInt
       ko += 0; xo += 0
+      val textAt = textSums(manyTypes)
+      val textIdx = Array.tabulate(many.size)(m => textAt.indexOf(m))
+      val textBytes = textAt.map(_ => new ByteArrayOutputStream()).toArray
+      val textOffs = textAt.map { _ => val o = new ArrayBuilder.ofInt; o += 0; o }.toArray
       def bytes(r: InternalRow, idx: Seq[Int], types: Seq[DataType], b: ByteArrayOutputStream, o: ArrayBuilder.ofInt,
                 tuple: Boolean, nulls: Seq[Boolean]): Unit = {
         if (!tuple) {
@@ -1093,30 +1769,52 @@ object TesseraCross extends PredicateHelper {
         o += b.size()
       }
       var n = 0
+      val nk = new ArrayBuilder.ofInt
+      var nNull = 0
+      val fb = new ArrayBuilder.ofLong
+      var errRow: InternalRow = null
       it.foreach { r =>
-        if (!kIdx.exists(r.isNullAt)) {
+        val nullF = fIdx.indices.exists(c => r.isNullAt(fIdx(c)) && !(fDist.nonEmpty && fDist(c)))
+        val nullKey = nullF || kIdx.exists(r.isNullAt)
+        if (!nullKey || keepNullKeys) {
+          for (c <- fIdx.indices) fb += (if (nullF) 0L else if (r.isNullAt(fIdx(c))) Long.MinValue else rowKey(r, fIdx(c), fType(c)))
           if (gIdx.indices.exists(c => !gNull(c) && r.isNullAt(gIdx(c))) || (vIdx >= 0 && r.isNullAt(vIdx)))
             throw new IllegalArgumentException("tessera: NULL group keys or values are not supported")
-          if (kBytes) bytes(r, kIdx, kTypes, kb, ko, kIdx.size > 1, Nil) else k += int(r, kIdx.head, kTypes.head)
+          if (nullKey) {
+            nk += n
+            nNull += 1
+            if (kBytes) {
+              if (kIdx.size > 1) for (t <- kTypes) {
+                val w = if (t == StringType || isTextKey(t)) 4 else 8
+                kb.write(new Array[Byte](w), 0, w)
+              }
+              ko += kb.size()
+            } else k += 0L
+          } else if (kBytes) bytes(r, kIdx, kTypes, kb, ko, kIdx.size > 1, Nil) else k += int(r, kIdx.head, kTypes.head)
           if (gBytes) bytes(r, gIdx, gTypes, xb, xo, gTuple, gNull) else x += int(r, gIdx.head, gTypes.head)
           if (hasValue && vInt) iv += (if (vIdx >= 0) int(r, vIdx, vType) else 1L)
-          else if (hasValue) v += (if (vIdx < 0) 1.0 else vType match {
-            case DoubleType => r.getDouble(vIdx); case FloatType => r.getFloat(vIdx).toDouble
-            case t => int(r, vIdx, t).toDouble
-          })
+          else if (hasValue) v += (if (vIdx < 0) 1.0 else r.getDouble(vIdx))
           var mask = 0L
           for ((fs, m) <- many.zipWithIndex) {
             var d = 1.0
             var isNull = false
             val types = manyTypes.lift(m).getOrElse(Nil)
             var iv = 1L
+            val pw = manyPow.lift(m).getOrElse(Nil)
             for ((f, c) <- fs.zipWithIndex if !isNull) {
               if (r.isNullAt(f)) {
                 if (!manyNull) throw new IllegalArgumentException("tessera: NULL group keys or values are not supported")
                 isNull = true
-              } else if (types.nonEmpty) iv = int(r, f, types(c))
-              else if (!manyCount.lift(m).getOrElse(false)) d *= r.getDouble(f)
+              } else if (textIdx(m) >= 0) {
+                val u = bytesOf(r, f, StringType)
+                textBytes(textIdx(m)).write(u, 0, u.length)
+              } else if (types.nonEmpty && pw.isEmpty) iv = int(r, f, types(c))
+              else if (types.nonEmpty) {
+                val w = if (pw(c) > 0) int(r, f, types(c)) else 1L
+                iv *= (if (pw(c) == 2) w * w else w)
+              } else if (!manyCount.lift(m).getOrElse(false)) d *= r.getDouble(f)
             }
+            if (textIdx(m) >= 0) textOffs(textIdx(m)) += textBytes(textIdx(m)).size()
             if (manyInt) mi += (if (!manyIsInt.lift(m).getOrElse(false) || isNull) 0L else iv)
             if (isNull) {
               mask |= 1L << m
@@ -1124,7 +1822,11 @@ object TesseraCross extends PredicateHelper {
             }
             mv += d
           }
-          if (manyNull) mn += mask
+          if (errIdx.exists(i => !r.isNullAt(i) && r.getBoolean(i))) {
+            mask |= 1L << 63
+            if (errRow == null) errRow = r.copy()
+          }
+          if (manyNull || errIdx.nonEmpty) mn += mask
           n += 1
         }
       }
@@ -1132,7 +1834,10 @@ object TesseraCross extends PredicateHelper {
         if (kBytes) ko.result() else null, if (gBytes) null else x.result(), if (gBytes) xb.toByteArray else null,
         if (gBytes) xo.result() else null, if (hasValue && !vInt) v.result() else null,
         if (hasValue && vInt) iv.result() else null, if (many.nonEmpty) mv.result() else null,
-        if (manyNull) mn.result() else null, if (manyInt) mi.result() else null))
+        if (manyNull || errIdx.nonEmpty) mn.result() else null, if (manyInt) mi.result() else null,
+        if (nNull > 0) nk.result() else null, if (fIdx.nonEmpty) fb.result() else null,
+        if (textAt.nonEmpty) textAt.indices.map(t => (textBytes(t).toByteArray, textOffs(t).result())).toArray else null,
+        errRow))
     }.collect()
   }
 }
@@ -1145,7 +1850,7 @@ case class TesseraCrossExec(output: Seq[Attribute], spec: TesseraCrossSpec, left
 
   override def simpleString(maxFields: Int): String =
     s"TesseraExec(cross product, agg=${if (spec.kinds.exists(_._1 == 4)) "AVG(a.v * b.w)" else if (spec.hasValue) "SUM(a.v * b.w)" else if (spec.distinctKeys) "COUNT(DISTINCT k)" else "COUNT(*)"}" +
-      (if (spec.kx.size > 1) s", ${spec.kx.size}-column key" else "") +
+      (if (spec.outer) ", left join" else "") + (if (spec.rowOps.nonEmpty) s", ${spec.rowOps.size} condition(s) on the pairs of rows" else "") + (if (spec.kx.size > 1) s", ${spec.kx.size}-column key" else "") +
       (if (spec.filters.nonEmpty) s", ${spec.filters.size} row filters" else "") +
       (if (spec.minValue > 0) s", prune below ${spec.minValue}" else "") + (if (spec.topk > 0) s", top ${spec.topk}" else "") + (if (spec.groupTopk > 0) s", rank ${spec.groupTopk}" else "") + ")"
 
@@ -1154,8 +1859,8 @@ case class TesseraCrossExec(output: Seq[Attribute], spec: TesseraCrossSpec, left
     val kStr = s.kStr
     val xStr = s.xDict
     val yStr = s.yDict
-    val xNull = if (s.xNull.isEmpty) s.xIdx.map(_ => false) else s.xNull
-    val yNull = if (s.yNull.isEmpty) s.yIdx.map(_ => false) else s.yNull
+    val xNull = s.xNull
+    val yNull = s.yNull
     val c = SQLConf.get
     val verbose = c.getConfString("spark.tessera.verbose", "false").toBoolean
     var t0 = System.nanoTime()
@@ -1166,10 +1871,13 @@ case class TesseraCrossExec(output: Seq[Attribute], spec: TesseraCrossSpec, left
     }
     val nMany = s.manySums.size
     val xs = TesseraCross.collect(left, s.kx, s.kxTypes, s.xIdx, s.xTypes, s.vIdx, s.vType, s.hasValue, s.vInt, xNull,
-      s.manySums.map(_._1), s.manyNull, s.manyCount, s.manyBits.map(_ > 0), s.manyTypes.map(_._1))
+      s.manySums.map(_._1), s.manyNull, s.manyCount, s.manyBits.map(_ > 0), s.manyTypes.map(_._1), s.outer,
+      s.rowX, s.rowX.map(left.output(_).dataType), s.rowErrX, fDist = s.rowOps.map(_ == 6), manyPow = s.manyPow.map(_._1))
     val ys = if (s.symmetric) Array.empty[TesseraPart]
              else TesseraCross.collect(right, s.ky, s.kyTypes, s.yIdx, s.yTypes, s.wIdx, s.wType, s.hasValue, s.vInt, yNull,
-               s.manySums.map(_._2), s.manyNull, s.manyCount, s.manyBits.map(_ > 0), s.manyTypes.map(_._2))
+               s.manySums.map(_._2), s.manyNull, s.manyCount, s.manyBits.map(_ > 0), s.manyTypes.map(_._2),
+               fIdx = s.rowY, fType = s.rowY.map(right.output(_).dataType),
+               errIdx = s.rowErrY, fDist = s.rowOps.map(_ == 6), manyPow = s.manyPow.map(_._2))
     phase(s"collect (symmetric ${s.symmetric})")
     val threads = TesseraConf.threads(c)
     val alive = org.apache.spark.sql.tessera.TesseraStatement.alive(sparkContext)
@@ -1177,14 +1885,24 @@ case class TesseraCrossExec(output: Seq[Attribute], spec: TesseraCrossSpec, left
     val kPack = if (kStr && s.kx.size > 1 && s.kyTypes.forall(TesseraCross.heldAsLong))
                   TesseraPacking.of(bytesOf(xs, true) ++ bytesOf(ys, true), s.kxTypes, Nil) else null
     val xPack = if (xStr) TesseraPacking.of(bytesOf(xs, false), s.xTypes, xNull) else null
-    val yPack = if (s.symmetric) xPack else if (yStr) TesseraPacking.of(bytesOf(ys, false), s.yTypes, yNull) else null
+    val none = if (!s.outer) null else {
+      val nullRow = new GenericInternalRow(if (s.yIdx.isEmpty) 0 else s.yIdx.max + 1)
+      for ((i, c) <- s.yIdx.zipWithIndex if c < s.yOuter.size && s.yOuter(c) != null) nullRow.update(i, s.yOuter(c))
+      val ob = new ByteArrayOutputStream()
+      TesseraTuple.encode(nullRow, s.yIdx, s.yTypes, ob, yNull)
+      ob.toByteArray
+    }
+    val yPack = if (s.symmetric) xPack else if (yStr) TesseraPacking.of(bytesOf(ys, false) ++
+      (if (none == null) Nil else Seq((none, Array(0, none.length), 1))), s.yTypes, yNull) else null
     val xUse = xStr && xPack == null
     val yUse = yStr && yPack == null
     phase(s"pack (keys ${kPack != null}, x ${xPack != null}, y ${yPack != null})")
     val h = TesseraRun.handle(if (s.symmetric) TesseraNative.create(s.hasValue) else TesseraNative.createCross(s.hasValue),
       "query handle")
     var dk, dx, dy = 0L
+    val dm = new Array[Long](nMany)
     try {
+      for (m <- 0 until nMany if s.manyCoded(m)) dm(m) = TesseraRun.handle(TesseraNative.dictNew(), "dictionary")
       if (kStr && kPack == null) dk = TesseraRun.handle(TesseraNative.dictNew(), "dictionary")
       if (xUse) dx = TesseraRun.handle(TesseraNative.dictNew(), "dictionary")
       if (yUse && !s.symmetric) dy = TesseraRun.handle(TesseraNative.dictNew(), "dictionary")
@@ -1195,29 +1913,80 @@ case class TesseraCrossExec(output: Seq[Attribute], spec: TesseraCrossSpec, left
       }
       def keys(p: TesseraPart) = if (kPack != null) kPack.pack(p.kBytes, p.kOffs, p.n)
                                  else if (kStr) codes(dk, p.kBytes, p.kOffs, p.n) else p.k
+      def textCodes(p: TesseraPart, types: Seq[Seq[DataType]]): Unit = if (p.text != null)
+        for ((m, t) <- TesseraCross.textSums(types).zipWithIndex) {
+          val c = codes(dm(m), p.text(t)._1, p.text(t)._2, p.n)
+          var i = 0
+          while (i < p.n) { p.manyI(i * nMany + m) = c(i); i += 1 }
+        }
+      val xTextTypes = s.manyTypes.map(_._1); val yTextTypes = s.manyTypes.map(_._2)
       if (nMany > 0) {
         val pairOp = if (s.filters.size == 1 && !xStr && !yStr) s.filters.head._3 match {
           case 0 => 1; case 1 => 2; case 2 => 3; case 3 => 4; case _ => 5
         } else 0
         TesseraNative.setMany(h, nMany, pairOp)
+        if (s.rowOps.nonEmpty) TesseraNative.setManyRowFilters(h, s.rowOps.map(o => if (o == 6) 5 else o).toArray)
         for (m <- s.manyBits.indices if s.manyBits(m) > 0) TesseraNative.setManyInt(h, m, true)
+        for (m <- s.manyOps.indices if s.manyOps(m) != 0) TesseraNative.setManyOp(h, m, s.manyOps(m))
+        for (m <- s.manyCombine.indices if s.manyCombine(m) != 0) TesseraNative.setManyCombine(h, m, s.manyCombine(m))
+        for (m <- s.manyDistinct.indices if s.manyDistinct(m) != 0) TesseraNative.setManyDistinct(h, m, s.manyDistinct(m))
       }
       for (p <- xs if p.n > 0) {
         val k = keys(p)
         val x = if (xPack != null) xPack.pack(p.xBytes, p.xOffs, p.n) else if (xStr) codes(dx, p.xBytes, p.xOffs, p.n) else p.x
-        if ((if (nMany > 0) TesseraNative.addMany2(h, false, k, x, p.many, p.manyI, p.manyNulls, p.n, nMany)
-             else if (s.vInt) TesseraNative.addI64(h, k, x, p.iv, p.n) else TesseraNative.add(h, k, x, p.v, p.n)) != 0)
+        textCodes(p, xTextTypes)
+        if (p.nullKeys != null) {
+          val isNull = new Array[Boolean](p.n)
+          p.nullKeys.foreach(i => isNull(i) = true)
+          def take(a: Array[Long], per: Int, want: Boolean): Array[Long] = if (a == null) null else {
+            val out = new ArrayBuilder.ofLong
+            var i = 0
+            while (i < p.n) {
+              if (isNull(i) == want) { var c = 0; while (c < per) { out += a(i * per + c); c += 1 } }
+              i += 1
+            }
+            out.result()
+          }
+          def takeD(a: Array[Double], per: Int, want: Boolean): Array[Double] = if (a == null) null else {
+            val out = new ArrayBuilder.ofDouble
+            var i = 0
+            while (i < p.n) {
+              if (isNull(i) == want) { var c = 0; while (c < per) { out += a(i * per + c); c += 1 } }
+              i += 1
+            }
+            out.result()
+          }
+          val nn = p.nullKeys.length
+          if ((p.n > nn && (TesseraNative.addMany2(h, false, take(k, 1, false), take(x, 1, false), takeD(p.many, nMany, false),
+                 take(p.manyI, nMany, false), take(p.manyNulls, 1, false), p.n - nn, nMany) != 0 ||
+                 (p.f != null && TesseraNative.addManyFilter(h, false, take(p.f, s.rowOps.size, false), p.n - nn) != 0))) ||
+              TesseraNative.addManyNullKey(h, take(x, 1, true), takeD(p.many, nMany, true), take(p.manyI, nMany, true),
+                take(p.manyNulls, 1, true), nn, nMany) != 0 ||
+              (p.f != null && TesseraNative.addManyFilter(h, false, take(p.f, s.rowOps.size, true), nn) != 0))
+            throw new IllegalStateException("tessera: out of memory (rows)")
+        } else if ((if (nMany > 0) TesseraNative.addMany2(h, false, k, x, p.many, p.manyI, p.manyNulls, p.n, nMany)
+             else if (s.vInt) TesseraNative.addI64(h, k, x, p.iv, p.n) else TesseraNative.add(h, k, x, p.v, p.n)) != 0 ||
+            (p.f != null && TesseraNative.addManyFilter(h, false, p.f, p.n) != 0))
           throw new IllegalStateException("tessera: out of memory (rows)")
       }
       for (p <- ys if p.n > 0) {
         val k = keys(p)
         val y = if (yPack != null) yPack.pack(p.xBytes, p.xOffs, p.n) else if (yStr) codes(dy, p.xBytes, p.xOffs, p.n) else p.x
+        textCodes(p, yTextTypes)
         if ((if (nMany > 0) TesseraNative.addMany2(h, true, k, y, p.many, p.manyI, p.manyNulls, p.n, nMany)
-             else if (s.vInt) TesseraNative.addYI64(h, k, y, p.iv, p.n) else TesseraNative.addY(h, k, y, p.v, p.n)) != 0)
+             else if (s.vInt) TesseraNative.addYI64(h, k, y, p.iv, p.n) else TesseraNative.addY(h, k, y, p.v, p.n)) != 0 ||
+            (p.f != null && TesseraNative.addManyFilter(h, true, p.f, p.n) != 0))
           throw new IllegalStateException("tessera: out of memory (rows)")
+      }
+      if (s.outer) {
+        val o = Array(0, none.length)
+        val group = if (yPack != null) yPack.pack(none, o, 1)(0) else codes(dy, none, o, 1)(0)
+        TesseraNative.setManyOuter(h, group, s.manyOuterNull)
+        if (s.manyOuterV.nonEmpty) TesseraNative.setManyOuterValues(h, s.manyOuterV.toArray, s.manyOuterIV.toArray)
       }
       if (xUse) TesseraNative.setXDict(h, dx)
       if (yUse && !s.symmetric) TesseraNative.setYDict(h, dy)
+      for (m <- 0 until nMany if dm(m) != 0L && s.manyText(m) != 0) TesseraNative.setManyDict(h, m, dm(m), s.manyText(m))
       phase("code and add")
       if (s.distinctKeys) TesseraNative.setDistinctKeys(h, true)
       if (s.two && nMany == 0) TesseraNative.setTwo(h, true)
@@ -1227,20 +1996,39 @@ case class TesseraCrossExec(output: Seq[Attribute], spec: TesseraCrossSpec, left
       if (s.groupTopk > 0) TesseraNative.setGroupTop(h, s.groupTopk, s.groupOf)
       if (s.dec) TesseraNative.setSumLimit(h, math.pow(10.0, math.min(38, s.decArgPrec + 10)))
       else if (s.vInt) TesseraNative.setSumLimit(h, math.pow(2.0, 63))
+      val marked = (xs ++ ys).exists(_.errRow != null)
+      if (marked) TesseraNative.setManyRowErrors(h, true)
       TesseraRun.run(h, alive, TesseraNative.run(h, 0, true, s.minValue, s.topk, threads, -1L, verbose))
       phase("run")
+      if (marked && (TesseraNative.floatErrors(h) & 4) != 0) {
+        for ((ps, raise, child) <- Seq((xs, s.raiseX, left), (ys, s.raiseY, right)); p <- ps if p.errRow != null; e <- raise)
+          BindReferences.bindReference(e, child.output).eval(p.errRow)
+        throw org.apache.spark.sql.tessera.TesseraErrors.arithmeticOverflow("integer overflow", "try_add")
+      }
       if (s.vInt && s.ansi && !s.dec) TesseraEvalModes.check(h, pvt, s.sumCheck && !rowSums)
-      for (m <- s.manyBits.indices if s.manyBits(m) > 0) {
+      val avgSums = s.kinds.collect { case (6, i) => i }.toSet
+      val statSums = s.manyStat.flatMap(_._2).toSet
+      for (m <- s.manyBits.indices if s.manyBits(m) > 0 && s.manyDec.nonEmpty && s.manyDec(m)._1 >= 0) {
+        if ((TesseraNative.manyOverflow(h, m, 0, 128) & 2) != 0)
+          throw org.apache.spark.sql.tessera.TesseraErrors.arithmeticOverflow("Overflow in sum of decimals",
+            if (avgSums(m)) "try_avg" else "try_sum")
+      }
+      for (m <- s.manyBits.indices if s.manyBits(m) > 0 && !(s.manyDec.nonEmpty && s.manyDec(m)._1 >= 0) && !statSums(m)) {
         val bits = if (s.manyBits(m) >= 16) s.manyBits(m) else 0
-        val ov = TesseraNative.manyOverflow(h, m, bits, 64)
+        val ov = TesseraNative.manyOverflow(h, m, bits, if (avgSums(m)) 0 else 64)
+        val how = if (s.manyCombine.isEmpty) 0 else s.manyCombine(m)
         if ((ov & 1) != 0)
-          throw org.apache.spark.sql.tessera.TesseraErrors.arithmeticOverflow(s"${if (bits == 64) "long" else "integer"} overflow", "try_multiply")
+          throw org.apache.spark.sql.tessera.TesseraErrors.arithmeticOverflow(s"${if (bits == 64) "long" else "integer"} overflow",
+            if (how == 0) "try_multiply" else if (how == 1) "try_add" else "try_subtract")
         if ((ov & 2) != 0) throw org.apache.spark.sql.tessera.TesseraErrors.arithmeticOverflow("long overflow", "try_add")
       }
       val general = TesseraNative.general(h)
       val xDict = if (xUse) sparkContext.broadcast((TesseraNative.xStringBytes(h), TesseraNative.xStringOffsets(h))) else null
       val yDict = if (yUse && s.symmetric) xDict
                   else if (yUse) sparkContext.broadcast((TesseraNative.yStringBytes(h), TesseraNative.yStringOffsets(h))) else null
+      val textDict = if ((0 until nMany).exists(s.manyText(_) != 0)) sparkContext.broadcast(Array.tabulate(nMany)(m =>
+                       if (s.manyText(m) != 0) (TesseraNative.dictStringBytes(dm(m)), TesseraNative.dictStringOffsets(dm(m)))
+                       else null)) else null
       val chunks = ArrayBuffer[(Array[Long], Array[Long], Array[Long], Array[Double], Int, Array[Long], Array[Long])]()
       val wideRows = s.dec || rowSums
       val viPer = if (nMany > 0) (if (s.manyBits.exists(_ > 0)) 2 * nMany else 0) else if (general && !s.two) 0 else 1
@@ -1268,11 +2056,24 @@ case class TesseraCrossExec(output: Seq[Attribute], spec: TesseraCrossSpec, left
       }
       phase(s"fetch (${chunks.map(_._5.toLong).sum} rows in ${chunks.size} chunks)")
       val types = output.map(_.dataType).toArray
+      if (s.scalar && chunks.isEmpty) {
+        val zero = s.kinds.map {
+          case (2, _) => true
+          case (5, i) => s.manyCount.lift(i).getOrElse(false) || s.manyDistinct.lift(i).exists(d => d == 1 || d == 2)
+          case _ => false
+        }
+        return sparkContext.parallelize(Seq(0), 1).mapPartitions { _ =>
+          val row = new GenericInternalRow(types.length)
+          for (col <- types.indices) row.update(col, if (zero(col)) 0L else null)
+          Iterator.single(UnsafeProjection.create(types)(row))
+        }
+      }
       sparkContext.parallelize(chunks.toSeq, math.max(1, chunks.size)).mapPartitions { it =>
         val proj = UnsafeProjection.create(types)
         val row = new GenericInternalRow(types.length)
         val (xb, xo) = if (xUse) xDict.value else (null, null)
         val (yb, yo) = if (yUse) yDict.value else (null, null)
+        val td = if (textDict != null) textDict.value else null
         def cols(v: Long, dict: Boolean, b: Array[Byte], o: Array[Long], t: Seq[DataType], nulls: Seq[Boolean]): Array[Any] =
           TesseraPairFilter.cols(v, dict, b, o, t, nulls)
         def typed(v: Any, t: DataType): Any = v match {
@@ -1312,10 +2113,57 @@ case class TesseraCrossExec(output: Seq[Attribute], spec: TesseraCrossSpec, left
                 row.update(col, s.kinds(col) match {
                   case (0, i) => typed(xc(i), s.xTypes(i))
                   case (1, j) => typed(yc(j), s.yTypes(j))
-                  case (5, i) if s.manyNull && (hi(q) >> i & 1L) == 1L => if (s.manyCount(i)) 0L else null
+                  case (5, i) if s.manyNull && (hi(q) >> i & 1L) == 1L =>
+                    if (s.manyCount(i) || (s.manyDistinct.nonEmpty && (s.manyDistinct(i) == 1 || s.manyDistinct(i) == 2))) 0L else null
                   case (5, i) if s.manyCount.nonEmpty && s.manyCount(i) => vd(q * nMany + i).toLong
+                  case (5, i) if td != null && td(i) != null =>
+                    val (b, o) = td(i)
+                    val c = vi(2 * (q * nMany + i)).toInt
+                    UTF8String.fromBytes(b, o(c).toInt, (o(c + 1) - o(c)).toInt)
+                  case (5, i) if s.manyOps.nonEmpty && s.manyOps(i) != 0 && s.manyBits(i) > 0 &&
+                      (types(col) == IntegerType || types(col) == DateType) =>
+                    vi(2 * (q * nMany + i)).toInt
+                  case (5, i) if s.manyOps.nonEmpty && s.manyOps(i) != 0 && s.manyBits(i) > 0 &&
+                      types(col).isInstanceOf[DecimalType] =>
+                    val dt = types(col).asInstanceOf[DecimalType]
+                    Decimal(vi(2 * (q * nMany + i)), dt.precision, dt.scale)
+                  case (5, i) if s.manyDec.nonEmpty && s.manyDec(i)._1 >= 0 =>
+                    val k = 2 * (q * nMany + i)
+                    val lo = vi(k); val hw = vi(k + 1)
+                    val u = if (hw == (lo >> 63)) java.math.BigInteger.valueOf(lo)
+                            else java.math.BigInteger.valueOf(hw).shiftLeft(64).add(new java.math.BigInteger(java.lang.Long.toUnsignedString(lo)))
+                    if (u.abs.compareTo(java.math.BigInteger.TEN.pow(s.manyDec(i)._2)) >= 0)
+                      throw org.apache.spark.sql.tessera.TesseraErrors.arithmeticOverflow("Overflow in sum of decimals", "try_sum")
+                    Decimal(new java.math.BigDecimal(u, s.manyDec(i)._1), s.manyDec(i)._2, s.manyDec(i)._1)
                   case (5, i) if s.manyBits.nonEmpty && s.manyBits(i) > 0 => vi(2 * (q * nMany + i))
+                  case (7, t) =>
+                    val (op, ix, zero) = s.manyStat(t)
+                    val k = q * nMany
+                    val pairs = if (s.manyNull && (hi(q) >> ix(5) & 1L) == 1L) 0L else vd(k + ix(5)).toLong
+                    if (pairs == 0L || (pairs == 1L && op != 1 && op != 3 && op != 5)) null
+                    else {
+                      val w = new Array[Long](10)
+                      for (j <- 0 until 5 if ix(j) >= 0) {
+                        w(2 * j) = vi(2 * (k + ix(j)))
+                        w(2 * j + 1) = vi(2 * (k + ix(j)) + 1)
+                      }
+                      val out = new Array[Double](1)
+                      TesseraNative.stat(op, pairs, w, out) match {
+                        case 0 => out(0)
+                        case 2 => zero.eval(null)
+                        case _ => null
+                      }
+                    }
                   case (6, i) if s.manyNull && (hi(q) >> i & 1L) == 1L => null
+                  case (6, i) if s.manyDec.nonEmpty && s.manyDec(i)._1 >= 0 =>
+                    val k = 2 * (q * nMany + i)
+                    val lo = vi(k); val hw = vi(k + 1)
+                    val u = if (hw == (lo >> 63)) java.math.BigInteger.valueOf(lo)
+                            else java.math.BigInteger.valueOf(hw).shiftLeft(64).add(new java.math.BigInteger(java.lang.Long.toUnsignedString(lo)))
+                    if (u.abs.compareTo(java.math.BigInteger.TEN.pow(s.manyDec(i)._2)) >= 0)
+                      throw org.apache.spark.sql.tessera.TesseraErrors.arithmeticOverflow("Overflow in sum of decimals", "try_avg")
+                    val sm = Decimal(new java.math.BigDecimal(u, s.manyDec(i)._1), s.manyDec(i)._2, s.manyDec(i)._1)
+                    fit(sm / Decimal(vd(q * nMany + i + 1).toLong), types(col), true)
                   case (6, i) => vd(q * nMany + i) / vd(q * nMany + i + 1)
                   case (5, i) => vd(q * nMany + i)
                   case (2, _) if s.two => cnt(q)
@@ -1340,6 +2188,7 @@ case class TesseraCrossExec(output: Seq[Attribute], spec: TesseraCrossSpec, left
       if (dk != 0L) TesseraNative.dictFree(dk)
       if (dx != 0L) TesseraNative.dictFree(dx)
       if (dy != 0L) TesseraNative.dictFree(dy)
+      dm.foreach(d => if (d != 0L) TesseraNative.dictFree(d))
     }
   }
 }

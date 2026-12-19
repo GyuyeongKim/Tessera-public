@@ -1,0 +1,2390 @@
+require tessera
+
+statement ok
+SET tessera_min_expansion = 0;
+
+statement ok
+SET tessera_min_expansion_cross = 0;
+
+statement ok
+SET tessera_min_expansion_measured = 0;
+
+statement ok
+CREATE TABLE r AS SELECT (hash(i) % 700)::INTEGER AS k, (hash(i * 7) % 200)::INTEGER AS x,
+  (1 + hash(i * 5) % 5)::DOUBLE AS v, (hash(i * 11) % 4)::INTEGER AS c, (hash(i) % 700 % 5)::INTEGER AS d,
+  (hash(i * 13) % 3)::INTEGER AS k2, (1 + hash(i * 17) % 3)::DOUBLE AS w,
+  DATE '2020-01-01' + (hash(i * 29) % 200)::INTEGER AS dt,
+  CASE WHEN hash(i * 7) % 200 % 7 = 0 THEN NULL ELSE (hash(i * 7) % 200)::INTEGER END AS nx,
+  TIMESTAMP '2021-03-01 00:00:00' + to_seconds((hash(i * 31) % 100000)::INTEGER) AS ts,
+  CASE WHEN hash(i * 7) % 200 % 9 = 0 THEN NULL
+       ELSE TIMESTAMP '2021-03-01 00:00:00' + to_seconds((hash(i * 37) % 100000)::INTEGER) END AS nts
+  FROM range(20000) t(i);
+
+statement ok
+CREATE TABLE s AS SELECT (hash(i + 1) % 700)::INTEGER AS k, (hash(i * 19) % 100)::INTEGER AS y,
+  (1 + hash(i * 23) % 3)::DOUBLE AS w FROM range(10000) t(i);
+
+statement ok
+CREATE TABLE tx AS SELECT x::INTEGER AS x, 'n' || (x % 50)::VARCHAR AS name, (x % 7)::INTEGER AS cat FROM range(200) t(x);
+
+statement ok
+CREATE TABLE ty AS SELECT y::INTEGER AS y, 'm' || (y % 30)::VARCHAR AS name FROM range(100) t(y);
+
+statement ok
+CREATE TABLE tk AS SELECT k::INTEGER AS k, (k % 3)::INTEGER AS flag FROM range(700) t(k);
+
+statement ok
+CREATE TABLE tv AS SELECT ((i * 7) % 220)::INTEGER AS x, (i % 4 + 1)::INTEGER AS pts FROM range(500) t(i);
+
+query II
+EXPLAIN SELECT ta.name AS i, tb.name AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k JOIN tx ta ON a.x = ta.x JOIN tx tb ON b.x = tb.x GROUP BY ta.name, tb.name;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_lk_both AS SELECT ta.name AS i, tb.name AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k JOIN tx ta ON a.x = ta.x JOIN tx tb ON b.x = tb.x GROUP BY ta.name, tb.name;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_lk_both AS SELECT ta.name AS i, tb.name AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k JOIN tx ta ON a.x = ta.x JOIN tx tb ON b.x = tb.x GROUP BY ta.name, tb.name;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_lk_both EXCEPT ALL SELECT * FROM off_lk_both) UNION ALL (SELECT * FROM off_lk_both EXCEPT ALL SELECT * FROM on_lk_both));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_lk_both;
+----
+true
+
+query II
+EXPLAIN SELECT ta.name AS i, tb.name AS j, SUM(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k JOIN tx ta ON a.x = ta.x JOIN ty tb ON b.y = tb.y GROUP BY ta.name, tb.name;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_lk_two_rel AS SELECT ta.name AS i, tb.name AS j, SUM(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k JOIN tx ta ON a.x = ta.x JOIN ty tb ON b.y = tb.y GROUP BY ta.name, tb.name;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_lk_two_rel AS SELECT ta.name AS i, tb.name AS j, SUM(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k JOIN tx ta ON a.x = ta.x JOIN ty tb ON b.y = tb.y GROUP BY ta.name, tb.name;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_lk_two_rel EXCEPT ALL SELECT * FROM off_lk_two_rel) UNION ALL (SELECT * FROM off_lk_two_rel EXCEPT ALL SELECT * FROM on_lk_two_rel));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_lk_two_rel;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(*) AS s FROM tk p JOIN r a ON a.k = p.k JOIN r b ON b.k = p.k WHERE p.flag = 1 GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_hub AS SELECT a.x AS i, b.x AS j, COUNT(*) AS s FROM tk p JOIN r a ON a.k = p.k JOIN r b ON b.k = p.k WHERE p.flag = 1 GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_hub AS SELECT a.x AS i, b.x AS j, COUNT(*) AS s FROM tk p JOIN r a ON a.k = p.k JOIN r b ON b.k = p.k WHERE p.flag = 1 GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_hub EXCEPT ALL SELECT * FROM off_hub) UNION ALL (SELECT * FROM off_hub EXCEPT ALL SELECT * FROM on_hub));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_hub;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, SUM(v.pts) AS s FROM r a JOIN r b ON a.k = b.k JOIN tv v ON v.x = a.x GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_fan_sum AS SELECT a.x AS i, b.x AS j, SUM(v.pts) AS s FROM r a JOIN r b ON a.k = b.k JOIN tv v ON v.x = a.x GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_fan_sum AS SELECT a.x AS i, b.x AS j, SUM(v.pts) AS s FROM r a JOIN r b ON a.k = b.k JOIN tv v ON v.x = a.x GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_fan_sum EXCEPT ALL SELECT * FROM off_fan_sum) UNION ALL (SELECT * FROM off_fan_sum EXCEPT ALL SELECT * FROM on_fan_sum));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_fan_sum;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, AVG(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k JOIN tv ON b.y = tv.x GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_eager_avg AS SELECT a.x AS i, b.y AS j, AVG(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k JOIN tv ON b.y = tv.x GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_eager_avg AS SELECT a.x AS i, b.y AS j, AVG(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k JOIN tv ON b.y = tv.x GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_eager_avg EXCEPT ALL SELECT * FROM off_eager_avg) UNION ALL (SELECT * FROM off_eager_avg EXCEPT ALL SELECT * FROM on_eager_avg));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_eager_avg;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(*) AS s, MIN(a.v) AS m, MAX(b.w) AS n FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_both AS SELECT a.x AS i, b.y AS j, COUNT(*) AS s, MIN(a.v) AS m, MAX(b.w) AS n FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_both AS SELECT a.x AS i, b.y AS j, COUNT(*) AS s, MIN(a.v) AS m, MAX(b.w) AS n FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_both EXCEPT ALL SELECT * FROM off_mm_both) UNION ALL (SELECT * FROM off_mm_both EXCEPT ALL SELECT * FROM on_mm_both));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_mm_both;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, MIN(a.nx) AS s FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_null AS SELECT a.x AS i, b.x AS j, MIN(a.nx) AS s FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_null AS SELECT a.x AS i, b.x AS j, MIN(a.nx) AS s FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_null EXCEPT ALL SELECT * FROM off_mm_null) UNION ALL (SELECT * FROM off_mm_null EXCEPT ALL SELECT * FROM on_mm_null));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_mm_null;
+----
+true
+
+query I
+SELECT count(*) > 0 FROM on_mm_null WHERE s IS NULL;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, MAX(a.v * b.w) AS s, MIN(a.c) AS m FROM r a JOIN s b ON a.k = b.k WHERE a.x < b.y GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_prod AS SELECT a.x AS i, b.y AS j, MAX(a.v * b.w) AS s, MIN(a.c) AS m FROM r a JOIN s b ON a.k = b.k WHERE a.x < b.y GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_prod AS SELECT a.x AS i, b.y AS j, MAX(a.v * b.w) AS s, MIN(a.c) AS m FROM r a JOIN s b ON a.k = b.k WHERE a.x < b.y GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_prod EXCEPT ALL SELECT * FROM off_mm_prod) UNION ALL (SELECT * FROM off_mm_prod EXCEPT ALL SELECT * FROM on_mm_prod));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_mm_prod;
+----
+true
+
+query II
+EXPLAIN SELECT ta.name AS i, tb.name AS j, MAX(a.c) AS s FROM r a JOIN r b ON a.k = b.k JOIN tx ta ON a.x = ta.x JOIN tx tb ON b.x = tb.x GROUP BY ta.name, tb.name;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_lookup AS SELECT ta.name AS i, tb.name AS j, MAX(a.c) AS s FROM r a JOIN r b ON a.k = b.k JOIN tx ta ON a.x = ta.x JOIN tx tb ON b.x = tb.x GROUP BY ta.name, tb.name;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_lookup AS SELECT ta.name AS i, tb.name AS j, MAX(a.c) AS s FROM r a JOIN r b ON a.k = b.k JOIN tx ta ON a.x = ta.x JOIN tx tb ON b.x = tb.x GROUP BY ta.name, tb.name;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_lookup EXCEPT ALL SELECT * FROM off_mm_lookup) UNION ALL (SELECT * FROM off_mm_lookup EXCEPT ALL SELECT * FROM on_mm_lookup));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_mm_lookup;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(a.v * b.w) AS s FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 3 GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_lo_sum AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(a.v * b.w) AS s FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 3 GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_lo_sum AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(a.v * b.w) AS s FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 3 GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_lo_sum EXCEPT ALL SELECT * FROM off_lo_sum) UNION ALL (SELECT * FROM off_lo_sum EXCEPT ALL SELECT * FROM on_lo_sum));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_lo_sum;
+----
+true
+
+query I
+SELECT count(*) > 0 FROM on_lo_sum WHERE j IS NULL AND s IS NULL AND n > 0;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(*) AS n, COUNT(b.w) AS c FROM s b RIGHT JOIN r a ON a.k = b.k AND b.y < 3 GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_lo_right AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, COUNT(b.w) AS c FROM s b RIGHT JOIN r a ON a.k = b.k AND b.y < 3 GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_lo_right AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, COUNT(b.w) AS c FROM s b RIGHT JOIN r a ON a.k = b.k AND b.y < 3 GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_lo_right EXCEPT ALL SELECT * FROM off_lo_right) UNION ALL (SELECT * FROM off_lo_right EXCEPT ALL SELECT * FROM on_lo_right));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_lo_right;
+----
+true
+
+query I
+SELECT count(*) > 0 FROM on_lo_right WHERE j IS NULL AND c = 0 AND n > 0;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.k AS j, COUNT(*) AS n, SUM(a.v * b.w) AS s, SUM(a.c) AS t, MIN(b.w) AS m, MAX(a.c) AS u, AVG(b.w) AS g FROM r a LEFT JOIN s b ON a.k2 = b.y GROUP BY a.x, b.k;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_lo_mixed AS SELECT a.x AS i, b.k AS j, COUNT(*) AS n, SUM(a.v * b.w) AS s, SUM(a.c) AS t, MIN(b.w) AS m, MAX(a.c) AS u, AVG(b.w) AS g FROM r a LEFT JOIN s b ON a.k2 = b.y GROUP BY a.x, b.k;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_lo_mixed AS SELECT a.x AS i, b.k AS j, COUNT(*) AS n, SUM(a.v * b.w) AS s, SUM(a.c) AS t, MIN(b.w) AS m, MAX(a.c) AS u, AVG(b.w) AS g FROM r a LEFT JOIN s b ON a.k2 = b.y GROUP BY a.x, b.k;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_lo_mixed EXCEPT ALL SELECT * FROM off_lo_mixed) UNION ALL (SELECT * FROM off_lo_mixed EXCEPT ALL SELECT * FROM on_lo_mixed));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_lo_mixed;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.k AS j, COUNT(*) AS n, SUM(b.w) AS t FROM r a LEFT JOIN (SELECT * FROM s WHERE y < 0) b ON a.k = b.k GROUP BY a.x, b.k;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_lo_empty AS SELECT a.x AS i, b.k AS j, COUNT(*) AS n, SUM(b.w) AS t FROM r a LEFT JOIN (SELECT * FROM s WHERE y < 0) b ON a.k = b.k GROUP BY a.x, b.k;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_lo_empty AS SELECT a.x AS i, b.k AS j, COUNT(*) AS n, SUM(b.w) AS t FROM r a LEFT JOIN (SELECT * FROM s WHERE y < 0) b ON a.k = b.k GROUP BY a.x, b.k;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_lo_empty EXCEPT ALL SELECT * FROM off_lo_empty) UNION ALL (SELECT * FROM off_lo_empty EXCEPT ALL SELECT * FROM on_lo_empty));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_lo_empty;
+----
+true
+
+query I
+SELECT count(*) = (SELECT count(DISTINCT x) FROM r) AND count(j) = 0 AND count(t) = 0 FROM on_lo_empty;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_rf_lt AS SELECT a.x AS i, b.x AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_rf_lt AS SELECT a.x AS i, b.x AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rf_lt EXCEPT ALL SELECT * FROM off_rf_lt) UNION ALL (SELECT * FROM off_rf_lt EXCEPT ALL SELECT * FROM on_rf_lt));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_rf_lt;
+----
+true
+
+query II
+EXPLAIN SELECT a.c AS i, b.c AS j, COUNT(*) AS s, SUM(a.v * b.w) AS t FROM r a JOIN r b ON a.k = b.k AND a.dt >= b.dt GROUP BY a.c, b.c;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_rf_date AS SELECT a.c AS i, b.c AS j, COUNT(*) AS s, SUM(a.v * b.w) AS t FROM r a JOIN r b ON a.k = b.k AND a.dt >= b.dt GROUP BY a.c, b.c;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_rf_date AS SELECT a.c AS i, b.c AS j, COUNT(*) AS s, SUM(a.v * b.w) AS t FROM r a JOIN r b ON a.k = b.k AND a.dt >= b.dt GROUP BY a.c, b.c;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rf_date EXCEPT ALL SELECT * FROM off_rf_date) UNION ALL (SELECT * FROM off_rf_date EXCEPT ALL SELECT * FROM on_rf_date));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_rf_date;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(*) AS s FROM r a JOIN s b ON a.k = b.k AND a.nx < b.y GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_rf_null AS SELECT a.x AS i, b.y AS j, COUNT(*) AS s FROM r a JOIN s b ON a.k = b.k AND a.nx < b.y GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_rf_null AS SELECT a.x AS i, b.y AS j, COUNT(*) AS s FROM r a JOIN s b ON a.k = b.k AND a.nx < b.y GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rf_null EXCEPT ALL SELECT * FROM off_rf_null) UNION ALL (SELECT * FROM off_rf_null EXCEPT ALL SELECT * FROM on_rf_null));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_rf_null;
+----
+true
+
+query II
+EXPLAIN SELECT a.d AS i, b.y AS j, COUNT(*) AS n, SUM(b.w) AS t FROM r a LEFT JOIN s b ON a.k = b.k AND a.x > b.y GROUP BY a.d, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_rf_outer AS SELECT a.d AS i, b.y AS j, COUNT(*) AS n, SUM(b.w) AS t FROM r a LEFT JOIN s b ON a.k = b.k AND a.x > b.y GROUP BY a.d, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_rf_outer AS SELECT a.d AS i, b.y AS j, COUNT(*) AS n, SUM(b.w) AS t FROM r a LEFT JOIN s b ON a.k = b.k AND a.x > b.y GROUP BY a.d, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rf_outer EXCEPT ALL SELECT * FROM off_rf_outer) UNION ALL (SELECT * FROM off_rf_outer EXCEPT ALL SELECT * FROM on_rf_outer));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_rf_outer;
+----
+true
+
+query I
+SELECT count(*) > 0 FROM on_rf_outer WHERE j IS NULL AND t IS NULL;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(*) AS s, MIN(a.c + b.c) AS m, MAX(a.c - b.c) AS u FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cb_min AS SELECT a.x AS i, b.x AS j, COUNT(*) AS s, MIN(a.c + b.c) AS m, MAX(a.c - b.c) AS u FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cb_min AS SELECT a.x AS i, b.x AS j, COUNT(*) AS s, MIN(a.c + b.c) AS m, MAX(a.c - b.c) AS u FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cb_min EXCEPT ALL SELECT * FROM off_cb_min) UNION ALL (SELECT * FROM off_cb_min EXCEPT ALL SELECT * FROM on_cb_min));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_cb_min;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, SUM(a.c + b.c) AS m FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cb_sum AS SELECT a.x AS i, b.x AS j, SUM(a.c + b.c) AS m FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cb_sum AS SELECT a.x AS i, b.x AS j, SUM(a.c + b.c) AS m FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cb_sum EXCEPT ALL SELECT * FROM off_cb_sum) UNION ALL (SELECT * FROM off_cb_sum EXCEPT ALL SELECT * FROM on_cb_sum));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_cb_sum;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM(a.v - b.w) AS m, MAX(b.w - a.v) AS u, AVG(a.v + b.w) AS g FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cb_dbl AS SELECT a.x AS i, b.y AS j, SUM(a.v - b.w) AS m, MAX(b.w - a.v) AS u, AVG(a.v + b.w) AS g FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cb_dbl AS SELECT a.x AS i, b.y AS j, SUM(a.v - b.w) AS m, MAX(b.w - a.v) AS u, AVG(a.v + b.w) AS g FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cb_dbl EXCEPT ALL SELECT * FROM off_cb_dbl) UNION ALL (SELECT * FROM off_cb_dbl EXCEPT ALL SELECT * FROM on_cb_dbl));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_cb_dbl;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(*) AS n, MIN(a.c + b.y) AS m FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 40 GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cb_outer AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, MIN(a.c + b.y) AS m FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 40 GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cb_outer AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, MIN(a.c + b.y) AS m FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 40 GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cb_outer EXCEPT ALL SELECT * FROM off_cb_outer) UNION ALL (SELECT * FROM off_cb_outer EXCEPT ALL SELECT * FROM on_cb_outer));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_cb_outer;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(DISTINCT a.c) AS m FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cd_cnt AS SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(DISTINCT a.c) AS m FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cd_cnt AS SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(DISTINCT a.c) AS m FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cd_cnt EXCEPT ALL SELECT * FROM off_cd_cnt) UNION ALL (SELECT * FROM off_cd_cnt EXCEPT ALL SELECT * FROM on_cd_cnt));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_cd_cnt;
+----
+true
+
+query I
+SELECT count(*) > 0 FROM on_cd_cnt WHERE m > 1 AND m < n;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.c) AS m FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cd_alone AS SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.c) AS m FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cd_alone AS SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.c) AS m FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cd_alone EXCEPT ALL SELECT * FROM off_cd_alone) UNION ALL (SELECT * FROM off_cd_alone EXCEPT ALL SELECT * FROM on_cd_alone));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_cd_alone;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.c) AS m, COUNT(DISTINCT b.d) AS u, SUM(a.v * b.w) AS s FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cd_both AS SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.c) AS m, COUNT(DISTINCT b.d) AS u, SUM(a.v * b.w) AS s FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cd_both AS SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.c) AS m, COUNT(DISTINCT b.d) AS u, SUM(a.v * b.w) AS s FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cd_both EXCEPT ALL SELECT * FROM off_cd_both) UNION ALL (SELECT * FROM off_cd_both EXCEPT ALL SELECT * FROM on_cd_both));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_cd_both;
+----
+true
+
+query II
+EXPLAIN SELECT a.d AS i, b.y AS j, COUNT(*) AS n, COUNT(DISTINCT a.nx) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.d, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cd_null AS SELECT a.d AS i, b.y AS j, COUNT(*) AS n, COUNT(DISTINCT a.nx) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.d, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cd_null AS SELECT a.d AS i, b.y AS j, COUNT(*) AS n, COUNT(DISTINCT a.nx) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.d, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cd_null EXCEPT ALL SELECT * FROM off_cd_null) UNION ALL (SELECT * FROM off_cd_null EXCEPT ALL SELECT * FROM on_cd_null));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_cd_null;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(DISTINCT b.d) AS m FROM r a JOIN r b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cd_rowf AS SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(DISTINCT b.d) AS m FROM r a JOIN r b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cd_rowf AS SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(DISTINCT b.d) AS m FROM r a JOIN r b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cd_rowf EXCEPT ALL SELECT * FROM off_cd_rowf) UNION ALL (SELECT * FROM off_cd_rowf EXCEPT ALL SELECT * FROM on_cd_rowf));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_cd_rowf;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(*) AS n, COUNT(DISTINCT b.k) AS m, COUNT(DISTINCT a.c) AS u FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 3 GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cd_outer AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, COUNT(DISTINCT b.k) AS m, COUNT(DISTINCT a.c) AS u FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 3 GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cd_outer AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, COUNT(DISTINCT b.k) AS m, COUNT(DISTINCT a.c) AS u FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 3 GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cd_outer EXCEPT ALL SELECT * FROM off_cd_outer) UNION ALL (SELECT * FROM off_cd_outer EXCEPT ALL SELECT * FROM on_cd_outer));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_cd_outer;
+----
+true
+
+query I
+SELECT count(*) > 0 FROM on_cd_outer WHERE j IS NULL AND m = 0 AND u > 0;
+----
+true
+
+statement ok
+CREATE TABLE o AS SELECT (i % 50)::INTEGER AS k, (i % 9)::INTEGER AS x, (i % 4)::INTEGER AS c,
+  CASE WHEN i % 4 = 3 THEN 2000000000 ELSE 5 END::INTEGER AS big FROM range(2000) t(i);
+
+query II
+EXPLAIN SELECT a.x, b.x, MAX(a.big + b.big) AS m FROM o a JOIN o b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_ov AS SELECT a.x AS i, b.x AS j, MAX(a.big + b.big) AS m FROM o a JOIN o b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_ov AS SELECT a.x AS i, b.x AS j, MAX(a.big + b.big) AS m FROM o a JOIN o b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_ov EXCEPT ALL SELECT * FROM off_ov) UNION ALL (SELECT * FROM off_ov EXCEPT ALL SELECT * FROM on_ov));
+----
+0
+
+statement error
+SELECT a.x, b.x, MAX(a.big + b.big) AS m FROM o a JOIN o b ON a.k = b.k AND a.c <= b.c GROUP BY a.x, b.x;
+----
+Overflow in addition of INT32
+
+statement ok
+SET tessera_enabled = false;
+
+statement error
+SELECT a.x, b.x, MAX(a.big + b.big) AS m FROM o a JOIN o b ON a.k = b.k AND a.c <= b.c GROUP BY a.x, b.x;
+----
+Overflow in addition of INT32
+
+statement ok
+SET tessera_enabled = true;
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, MIN(a.dt) AS s, MAX(b.ts) AS m, COUNT(*) AS n FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_date AS SELECT a.x AS i, b.x AS j, MIN(a.dt) AS s, MAX(b.ts) AS m, COUNT(*) AS n FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_date AS SELECT a.x AS i, b.x AS j, MIN(a.dt) AS s, MAX(b.ts) AS m, COUNT(*) AS n FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_date EXCEPT ALL SELECT * FROM off_mm_date) UNION ALL (SELECT * FROM off_mm_date EXCEPT ALL SELECT * FROM on_mm_date));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_mm_date;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, MAX(a.nts) AS s, MIN(b.dt) AS m FROM r a JOIN r b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_ts_null AS SELECT a.x AS i, b.x AS j, MAX(a.nts) AS s, MIN(b.dt) AS m FROM r a JOIN r b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_ts_null AS SELECT a.x AS i, b.x AS j, MAX(a.nts) AS s, MIN(b.dt) AS m FROM r a JOIN r b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_ts_null EXCEPT ALL SELECT * FROM off_mm_ts_null) UNION ALL (SELECT * FROM off_mm_ts_null EXCEPT ALL SELECT * FROM on_mm_ts_null));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_mm_ts_null;
+----
+true
+
+query I
+SELECT count(*) > 0 FROM on_mm_ts_null WHERE s IS NULL;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.c AS j, MIN(b.dt) AS s, MAX(a.ts) AS m, MAX(b.nts) AS t FROM r a LEFT JOIN (SELECT * FROM r WHERE k < 300) b ON a.k = b.k GROUP BY a.x, b.c;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_date_outer AS SELECT a.x AS i, b.c AS j, MIN(b.dt) AS s, MAX(a.ts) AS m, MAX(b.nts) AS t FROM r a LEFT JOIN (SELECT * FROM r WHERE k < 300) b ON a.k = b.k GROUP BY a.x, b.c;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_date_outer AS SELECT a.x AS i, b.c AS j, MIN(b.dt) AS s, MAX(a.ts) AS m, MAX(b.nts) AS t FROM r a LEFT JOIN (SELECT * FROM r WHERE k < 300) b ON a.k = b.k GROUP BY a.x, b.c;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_date_outer EXCEPT ALL SELECT * FROM off_mm_date_outer) UNION ALL (SELECT * FROM off_mm_date_outer EXCEPT ALL SELECT * FROM on_mm_date_outer));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_mm_date_outer;
+----
+true
+
+query I
+SELECT count(*) > 0 FROM on_mm_date_outer WHERE s IS NULL;
+----
+true
+
+statement ok
+CREATE TABLE rt AS SELECT k, x, c,
+  (['', 'a', 'ab', 'B', 'é', 'zz', 'k10', 'k9', 'abc', '~', ' ', '10', '9'])[1 + ((k + c * 3 + x) % 13)::INTEGER] AS sv,
+  CASE WHEN x % 9 = 0 THEN NULL ELSE (['z', 'Z', 'é', '', 'aa', 'a b'])[1 + ((k * 5 + x) % 6)::INTEGER] END AS nsv
+  FROM r;
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, MIN(a.sv) AS s, MAX(b.sv) AS m, MAX(a.sv) AS u, COUNT(*) AS n FROM rt a JOIN rt b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_text AS SELECT a.x AS i, b.x AS j, MIN(a.sv) AS s, MAX(b.sv) AS m, MAX(a.sv) AS u, COUNT(*) AS n FROM rt a JOIN rt b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_text AS SELECT a.x AS i, b.x AS j, MIN(a.sv) AS s, MAX(b.sv) AS m, MAX(a.sv) AS u, COUNT(*) AS n FROM rt a JOIN rt b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_text EXCEPT ALL SELECT * FROM off_mm_text) UNION ALL (SELECT * FROM off_mm_text EXCEPT ALL SELECT * FROM on_mm_text));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_mm_text;
+----
+true
+
+query I
+SELECT count(DISTINCT s) > 3 AND count(DISTINCT m) > 3 AND count(*) FILTER (WHERE s <> u) > 0 FROM on_mm_text;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, MAX(a.nsv) AS s, MIN(b.sv) AS m FROM rt a JOIN rt b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_text_null AS SELECT a.x AS i, b.x AS j, MAX(a.nsv) AS s, MIN(b.sv) AS m FROM rt a JOIN rt b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_text_null AS SELECT a.x AS i, b.x AS j, MAX(a.nsv) AS s, MIN(b.sv) AS m FROM rt a JOIN rt b ON a.k = b.k AND a.c < b.c GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_text_null EXCEPT ALL SELECT * FROM off_mm_text_null) UNION ALL (SELECT * FROM off_mm_text_null EXCEPT ALL SELECT * FROM on_mm_text_null));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_mm_text_null;
+----
+true
+
+query I
+SELECT count(*) > 0 FROM on_mm_text_null WHERE s IS NULL;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.c AS j, MIN(b.sv) AS s, MAX(a.sv) AS m, MAX(b.nsv) AS t FROM rt a LEFT JOIN (SELECT * FROM rt WHERE k < 300) b ON a.k = b.k GROUP BY a.x, b.c;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_text_outer AS SELECT a.x AS i, b.c AS j, MIN(b.sv) AS s, MAX(a.sv) AS m, MAX(b.nsv) AS t FROM rt a LEFT JOIN (SELECT * FROM rt WHERE k < 300) b ON a.k = b.k GROUP BY a.x, b.c;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_text_outer AS SELECT a.x AS i, b.c AS j, MIN(b.sv) AS s, MAX(a.sv) AS m, MAX(b.nsv) AS t FROM rt a LEFT JOIN (SELECT * FROM rt WHERE k < 300) b ON a.k = b.k GROUP BY a.x, b.c;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_text_outer EXCEPT ALL SELECT * FROM off_mm_text_outer) UNION ALL (SELECT * FROM off_mm_text_outer EXCEPT ALL SELECT * FROM on_mm_text_outer));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_mm_text_outer;
+----
+true
+
+query I
+SELECT count(*) > 0 FROM on_mm_text_outer WHERE s IS NULL;
+----
+true
+
+statement ok
+CREATE TABLE on_mm_text_nocase AS SELECT a.x AS i, b.x AS j, MIN(a.sv COLLATE NOCASE) AS s, MAX(upper(b.sv)) AS m, MIN(a.sv || b.sv) AS u FROM rt a JOIN rt b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_text_nocase AS SELECT a.x AS i, b.x AS j, MIN(a.sv COLLATE NOCASE) AS s, MAX(upper(b.sv)) AS m, MIN(a.sv || b.sv) AS u FROM rt a JOIN rt b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_text_nocase EXCEPT ALL SELECT * FROM off_mm_text_nocase) UNION ALL (SELECT * FROM off_mm_text_nocase EXCEPT ALL SELECT * FROM on_mm_text_nocase));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_mm_text_nocase;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.sv) AS s, COUNT(DISTINCT b.dt) AS m, COUNT(DISTINCT a.nsv) AS u, COUNT(*) AS n FROM rt a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cd_typed AS SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.sv) AS s, COUNT(DISTINCT b.dt) AS m, COUNT(DISTINCT a.nsv) AS u, COUNT(*) AS n FROM rt a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cd_typed AS SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.sv) AS s, COUNT(DISTINCT b.dt) AS m, COUNT(DISTINCT a.nsv) AS u, COUNT(*) AS n FROM rt a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cd_typed EXCEPT ALL SELECT * FROM off_cd_typed) UNION ALL (SELECT * FROM off_cd_typed EXCEPT ALL SELECT * FROM on_cd_typed));
+----
+0
+
+query I
+SELECT count(*) FILTER (WHERE s > 1) > 0 AND count(*) FILTER (WHERE m > 1) > 0 AND count(*) FILTER (WHERE u > 1) > 0 FROM on_cd_typed;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.sv) AS s, COUNT(DISTINCT b.dt) AS m, COUNT(DISTINCT a.c) AS u, COUNT(*) AS n FROM (SELECT k, x, c, sv FROM rt WHERE c < 3) a JOIN (SELECT * FROM r WHERE d > 0) b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cd_subquery AS SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.sv) AS s, COUNT(DISTINCT b.dt) AS m, COUNT(DISTINCT a.c) AS u, COUNT(*) AS n FROM (SELECT k, x, c, sv FROM rt WHERE c < 3) a JOIN (SELECT * FROM r WHERE d > 0) b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cd_subquery AS SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.sv) AS s, COUNT(DISTINCT b.dt) AS m, COUNT(DISTINCT a.c) AS u, COUNT(*) AS n FROM (SELECT k, x, c, sv FROM rt WHERE c < 3) a JOIN (SELECT * FROM r WHERE d > 0) b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cd_subquery EXCEPT ALL SELECT * FROM off_cd_subquery) UNION ALL (SELECT * FROM off_cd_subquery EXCEPT ALL SELECT * FROM on_cd_subquery));
+----
+0
+
+query I
+SELECT count(*) > 1000 AND count(*) FILTER (WHERE s > 1) > 0 AND count(*) FILTER (WHERE m > 1) > 0 AND max(u) = 3 FROM on_cd_subquery;
+----
+true
+
+statement ok
+CREATE TABLE rd AS SELECT k, x, c, CAST((x % 41 - 20) * 1.25 + c * 0.01 AS DECIMAL(9, 2)) AS p,
+  CASE WHEN x % 9 = 0 THEN NULL ELSE CAST((k % 23 - 11) * 0.125 AS DECIMAL(4, 3)) END AS np,
+  CAST(k::BIGINT * 1000003 - 350000000 + x AS DECIMAL(18, 0)) AS p18, CAST(x - 100 AS DECIMAL(20, 2)) AS p20 FROM r;
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, MIN(a.p) AS s, MAX(b.np) AS m, MAX(a.p18) AS u, MIN(b.p18) AS w, COUNT(*) AS n FROM rd a JOIN rd b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_decimal AS SELECT a.x AS i, b.x AS j, MIN(a.p) AS s, MAX(b.np) AS m, MAX(a.p18) AS u, MIN(b.p18) AS w, COUNT(*) AS n FROM rd a JOIN rd b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_decimal AS SELECT a.x AS i, b.x AS j, MIN(a.p) AS s, MAX(b.np) AS m, MAX(a.p18) AS u, MIN(b.p18) AS w, COUNT(*) AS n FROM rd a JOIN rd b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_decimal EXCEPT ALL SELECT * FROM off_mm_decimal) UNION ALL (SELECT * FROM off_mm_decimal EXCEPT ALL SELECT * FROM on_mm_decimal));
+----
+0
+
+query I
+SELECT count(*) FILTER (WHERE s < 0) > 0 AND count(*) FILTER (WHERE s > 0) > 0 AND count(*) FILTER (WHERE m IS NULL) > 0 AND count(*) FILTER (WHERE m < 1.375) > 0 AND count(*) FILTER (WHERE w < 0) > 0 AND count(DISTINCT s) > 3 FROM on_mm_decimal;
+----
+true
+
+query I
+SELECT DISTINCT typeof(s) || ' ' || typeof(m) || ' ' || typeof(u) FROM on_mm_decimal;
+----
+DECIMAL(9,2) DECIMAL(4,3) DECIMAL(18,0)
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, MIN(b.p) AS s, MAX(a.np) AS m, COUNT(*) AS n FROM rd a LEFT JOIN rd b ON a.k = b.k AND b.x < 3 GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_decimal_outer AS SELECT a.x AS i, b.x AS j, MIN(b.p) AS s, MAX(a.np) AS m, COUNT(*) AS n FROM rd a LEFT JOIN rd b ON a.k = b.k AND b.x < 3 GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_decimal_outer AS SELECT a.x AS i, b.x AS j, MIN(b.p) AS s, MAX(a.np) AS m, COUNT(*) AS n FROM rd a LEFT JOIN rd b ON a.k = b.k AND b.x < 3 GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_decimal_outer EXCEPT ALL SELECT * FROM off_mm_decimal_outer) UNION ALL (SELECT * FROM off_mm_decimal_outer EXCEPT ALL SELECT * FROM on_mm_decimal_outer));
+----
+0
+
+query I
+SELECT count(*) FILTER (WHERE j IS NULL AND s IS NULL) > 0 AND count(*) FILTER (WHERE j IS NOT NULL AND s IS NOT NULL) > 0 FROM on_mm_decimal_outer;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.p) AS s, COUNT(DISTINCT b.np) AS m, COUNT(DISTINCT a.p18) AS u, COUNT(*) AS n FROM rd a JOIN rd b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cd_decimal AS SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.p) AS s, COUNT(DISTINCT b.np) AS m, COUNT(DISTINCT a.p18) AS u, COUNT(*) AS n FROM rd a JOIN rd b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cd_decimal AS SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.p) AS s, COUNT(DISTINCT b.np) AS m, COUNT(DISTINCT a.p18) AS u, COUNT(*) AS n FROM rd a JOIN rd b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cd_decimal EXCEPT ALL SELECT * FROM off_cd_decimal) UNION ALL (SELECT * FROM off_cd_decimal EXCEPT ALL SELECT * FROM on_cd_decimal));
+----
+0
+
+query I
+SELECT max(s) = 4 AND count(*) FILTER (WHERE m > 1) > 0 AND count(*) FILTER (WHERE m = 0) > 0 AND count(*) FILTER (WHERE u > 1) > 0 FROM on_cd_decimal;
+----
+true
+
+statement ok
+CREATE TABLE on_mm_decimal_wide AS SELECT a.x AS i, b.x AS j, MAX(a.p20) AS s, MIN(a.p * b.p) AS m, MAX(a.p + 1) AS u, COUNT(DISTINCT b.p20) AS w FROM rd a JOIN rd b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_decimal_wide AS SELECT a.x AS i, b.x AS j, MAX(a.p20) AS s, MIN(a.p * b.p) AS m, MAX(a.p + 1) AS u, COUNT(DISTINCT b.p20) AS w FROM rd a JOIN rd b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_decimal_wide EXCEPT ALL SELECT * FROM off_mm_decimal_wide) UNION ALL (SELECT * FROM off_mm_decimal_wide EXCEPT ALL SELECT * FROM on_mm_decimal_wide));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_mm_decimal_wide;
+----
+true
+
+statement ok
+SET threads = 8;
+
+statement ok
+CREATE TABLE big AS SELECT (i % 90000)::INTEGER AS k, (hash(i) % 40)::INTEGER AS x,
+  's' || (hash(i * 5) % 5000)::VARCHAR AS sv,
+  CASE WHEN hash(i * 7) % 11 = 0 THEN NULL ELSE 'é' || (hash(i * 13) % 3000)::VARCHAR END AS nsv,
+  DATE '2020-01-01' + (hash(i * 17) % 3000)::INTEGER AS dt FROM range(400000) t(i);
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, MIN(a.sv) AS s, MAX(b.nsv) AS m, COUNT(DISTINCT a.nsv) AS u, COUNT(DISTINCT b.dt) AS v, MAX(a.sv) AS w, COUNT(*) AS n FROM big a JOIN big b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_text_big AS SELECT a.x AS i, b.x AS j, MIN(a.sv) AS s, MAX(b.nsv) AS m, COUNT(DISTINCT a.nsv) AS u, COUNT(DISTINCT b.dt) AS v, MAX(a.sv) AS w, COUNT(*) AS n FROM big a JOIN big b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_text_big AS SELECT a.x AS i, b.x AS j, MIN(a.sv) AS s, MAX(b.nsv) AS m, COUNT(DISTINCT a.nsv) AS u, COUNT(DISTINCT b.dt) AS v, MAX(a.sv) AS w, COUNT(*) AS n FROM big a JOIN big b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_text_big EXCEPT ALL SELECT * FROM off_mm_text_big) UNION ALL (SELECT * FROM off_mm_text_big EXCEPT ALL SELECT * FROM on_mm_text_big));
+----
+0
+
+query I
+SELECT count(*) = 1600 AND count(DISTINCT s) > 3 AND count(DISTINCT m) > 3 AND min(u) > 100 AND min(v) > 100 AND count(*) FILTER (WHERE s <> w) = 1600 FROM on_mm_text_big;
+----
+true
+
+statement ok
+CREATE TABLE fz AS SELECT (i % 300)::INTEGER AS k, (hash(i) % 20)::INTEGER AS x,
+  CASE i % 6 WHEN 0 THEN '-0.0'::DOUBLE WHEN 1 THEN 0.0::DOUBLE WHEN 2 THEN 'NaN'::DOUBLE WHEN 3 THEN -('NaN'::DOUBLE)
+    WHEN 4 THEN NULL ELSE (hash(i * 3) % 7)::DOUBLE END AS f FROM range(6000) t(i);
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(DISTINCT a.c + a.d) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cd_expr AS SELECT a.x AS i, b.y AS j, COUNT(DISTINCT a.c + a.d) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cd_expr AS SELECT a.x AS i, b.y AS j, COUNT(DISTINCT a.c + a.d) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cd_expr EXCEPT ALL SELECT * FROM off_cd_expr) UNION ALL (SELECT * FROM off_cd_expr EXCEPT ALL SELECT * FROM on_cd_expr));
+----
+0
+
+query I
+SELECT count(*) > 0 AND max(m) > 4 FROM on_cd_expr;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(*) AS n, COUNT(DISTINCT a.c) AS m FROM (SELECT k, x, c + d AS c FROM r) a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cd_subq_expr AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, COUNT(DISTINCT a.c) AS m FROM (SELECT k, x, c + d AS c FROM r) a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cd_subq_expr AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, COUNT(DISTINCT a.c) AS m FROM (SELECT k, x, c + d AS c FROM r) a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cd_subq_expr EXCEPT ALL SELECT * FROM off_cd_subq_expr) UNION ALL (SELECT * FROM off_cd_subq_expr EXCEPT ALL SELECT * FROM on_cd_subq_expr));
+----
+0
+
+statement ok
+CREATE TABLE on_sq_group AS SELECT a.g AS i, b.y AS j, COUNT(*) AS n, SUM(a.u) AS m FROM (SELECT k, x % 10 AS g, c * 2 + d AS u FROM r) a JOIN s b ON a.k = b.k GROUP BY a.g, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_sq_group AS SELECT a.g AS i, b.y AS j, COUNT(*) AS n, SUM(a.u) AS m FROM (SELECT k, x % 10 AS g, c * 2 + d AS u FROM r) a JOIN s b ON a.k = b.k GROUP BY a.g, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_sq_group EXCEPT ALL SELECT * FROM off_sq_group) UNION ALL (SELECT * FROM off_sq_group EXCEPT ALL SELECT * FROM on_sq_group));
+----
+0
+
+statement ok
+CREATE TABLE on_sq_nested AS SELECT a.x AS i, b.y AS j, MIN(a.u2) AS m, COUNT(*) AS n FROM (SELECT k, x, u + 1 AS u2 FROM (SELECT k, x, c - d AS u FROM r) t) a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_sq_nested AS SELECT a.x AS i, b.y AS j, MIN(a.u2) AS m, COUNT(*) AS n FROM (SELECT k, x, u + 1 AS u2 FROM (SELECT k, x, c - d AS u FROM r) t) a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_sq_nested EXCEPT ALL SELECT * FROM off_sq_nested) UNION ALL (SELECT * FROM off_sq_nested EXCEPT ALL SELECT * FROM on_sq_nested));
+----
+0
+
+statement ok
+CREATE TABLE on_sq_left_kept AS SELECT a.g AS i, b.y AS j, COUNT(*) AS n FROM (SELECT k, x % 10 AS g FROM r) a LEFT JOIN s b ON a.k = b.k GROUP BY a.g, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_sq_left_kept AS SELECT a.g AS i, b.y AS j, COUNT(*) AS n FROM (SELECT k, x % 10 AS g FROM r) a LEFT JOIN s b ON a.k = b.k GROUP BY a.g, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_sq_left_kept EXCEPT ALL SELECT * FROM off_sq_left_kept) UNION ALL (SELECT * FROM off_sq_left_kept EXCEPT ALL SELECT * FROM on_sq_left_kept));
+----
+0
+
+statement ok
+CREATE TABLE on_sq_left_padded AS SELECT a.x AS i, b.h AS j, COUNT(*) AS n, SUM(b.h) AS m FROM r a LEFT JOIN (SELECT k * 2 AS k2, COALESCE(y, 0) + 1 AS h FROM s) b ON a.k = b.k2 GROUP BY a.x, b.h;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_sq_left_padded AS SELECT a.x AS i, b.h AS j, COUNT(*) AS n, SUM(b.h) AS m FROM r a LEFT JOIN (SELECT k * 2 AS k2, COALESCE(y, 0) + 1 AS h FROM s) b ON a.k = b.k2 GROUP BY a.x, b.h;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_sq_left_padded EXCEPT ALL SELECT * FROM off_sq_left_padded) UNION ALL (SELECT * FROM off_sq_left_padded EXCEPT ALL SELECT * FROM on_sq_left_padded));
+----
+0
+
+statement ok
+CREATE TABLE on_lo_coalesce AS SELECT a.x AS i, COALESCE(b.k, -1) AS j, COUNT(*) AS n FROM r a LEFT JOIN s b ON a.k = b.y GROUP BY a.x, COALESCE(b.k, -1);
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_lo_coalesce AS SELECT a.x AS i, COALESCE(b.k, -1) AS j, COUNT(*) AS n FROM r a LEFT JOIN s b ON a.k = b.y GROUP BY a.x, COALESCE(b.k, -1);
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_lo_coalesce EXCEPT ALL SELECT * FROM off_lo_coalesce) UNION ALL (SELECT * FROM off_lo_coalesce EXCEPT ALL SELECT * FROM on_lo_coalesce));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_sq_left_padded WHERE j IS NULL;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.f) AS m, COUNT(DISTINCT b.f) AS u, COUNT(*) AS n FROM fz a JOIN fz b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cd_double AS SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.f) AS m, COUNT(DISTINCT b.f) AS u, COUNT(*) AS n FROM fz a JOIN fz b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cd_double AS SELECT a.x AS i, b.x AS j, COUNT(DISTINCT a.f) AS m, COUNT(DISTINCT b.f) AS u, COUNT(*) AS n FROM fz a JOIN fz b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cd_double EXCEPT ALL SELECT * FROM off_cd_double) UNION ALL (SELECT * FROM off_cd_double EXCEPT ALL SELECT * FROM on_cd_double));
+----
+0
+
+query I
+SELECT count(*) > 0 AND max(m) <= 9 AND max(u) <= 9 FROM on_cd_double;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(DISTINCT a.v * 0.5) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cd_double_expr AS SELECT a.x AS i, b.y AS j, COUNT(DISTINCT a.v * 0.5) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cd_double_expr AS SELECT a.x AS i, b.y AS j, COUNT(DISTINCT a.v * 0.5) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cd_double_expr EXCEPT ALL SELECT * FROM off_cd_double_expr) UNION ALL (SELECT * FROM off_cd_double_expr EXCEPT ALL SELECT * FROM on_cd_double_expr));
+----
+0
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(DISTINCT upper(a.nsv)) AS m, COUNT(*) AS n FROM big a JOIN big b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_cd_text_expr AS SELECT a.x AS i, b.x AS j, COUNT(DISTINCT upper(a.nsv)) AS m, COUNT(*) AS n FROM big a JOIN big b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_cd_text_expr AS SELECT a.x AS i, b.x AS j, COUNT(DISTINCT upper(a.nsv)) AS m, COUNT(*) AS n FROM big a JOIN big b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_cd_text_expr EXCEPT ALL SELECT * FROM off_cd_text_expr) UNION ALL (SELECT * FROM off_cd_text_expr EXCEPT ALL SELECT * FROM on_cd_text_expr));
+----
+0
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, MAX(upper(a.nsv)) AS s, MIN(lower(b.sv)) AS t FROM big a JOIN big b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_text_upper AS SELECT a.x AS i, b.x AS j, MAX(upper(a.nsv)) AS s, MIN(lower(b.sv)) AS t FROM big a JOIN big b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_text_upper AS SELECT a.x AS i, b.x AS j, MAX(upper(a.nsv)) AS s, MIN(lower(b.sv)) AS t FROM big a JOIN big b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_text_upper EXCEPT ALL SELECT * FROM off_mm_text_upper) UNION ALL (SELECT * FROM off_mm_text_upper EXCEPT ALL SELECT * FROM on_mm_text_upper));
+----
+0
+
+query I
+SELECT count(*) = 1600 AND min(s) LIKE 'É%' AND min(t) LIKE 's%' FROM on_mm_text_upper;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, MAX(CAST(a.dt AS TIMESTAMP)) AS s, COUNT(*) AS n FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_mm_date_cast AS SELECT a.x AS i, b.x AS j, MAX(CAST(a.dt AS TIMESTAMP)) AS s, COUNT(*) AS n FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_mm_date_cast AS SELECT a.x AS i, b.x AS j, MAX(CAST(a.dt AS TIMESTAMP)) AS s, COUNT(*) AS n FROM r a JOIN r b ON a.k = b.k GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_mm_date_cast EXCEPT ALL SELECT * FROM off_mm_date_cast) UNION ALL (SELECT * FROM off_mm_date_cast EXCEPT ALL SELECT * FROM on_mm_date_cast));
+----
+0
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(DISTINCT a.f) AS m FROM fz a JOIN fz b ON a.k = b.k AND a.f <= b.f GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_rf_double_le AS SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(DISTINCT a.f) AS m FROM fz a JOIN fz b ON a.k = b.k AND a.f <= b.f GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_rf_double_le AS SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(DISTINCT a.f) AS m FROM fz a JOIN fz b ON a.k = b.k AND a.f <= b.f GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rf_double_le EXCEPT ALL SELECT * FROM off_rf_double_le) UNION ALL (SELECT * FROM off_rf_double_le EXCEPT ALL SELECT * FROM on_rf_double_le));
+----
+0
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(*) AS n FROM fz a JOIN fz b ON a.k = b.k AND a.f <> b.f GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_rf_double_ne AS SELECT a.x AS i, b.x AS j, COUNT(*) AS n FROM fz a JOIN fz b ON a.k = b.k AND a.f <> b.f GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_rf_double_ne AS SELECT a.x AS i, b.x AS j, COUNT(*) AS n FROM fz a JOIN fz b ON a.k = b.k AND a.f <> b.f GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rf_double_ne EXCEPT ALL SELECT * FROM off_rf_double_ne) UNION ALL (SELECT * FROM off_rf_double_ne EXCEPT ALL SELECT * FROM on_rf_double_ne));
+----
+0
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(b.f) AS m FROM fz a LEFT JOIN fz b ON a.k = b.k AND a.f > b.f GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_rf_double_left AS SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(b.f) AS m FROM fz a LEFT JOIN fz b ON a.k = b.k AND a.f > b.f GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_rf_double_left AS SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(b.f) AS m FROM fz a LEFT JOIN fz b ON a.k = b.k AND a.f > b.f GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rf_double_left EXCEPT ALL SELECT * FROM off_rf_double_left) UNION ALL (SELECT * FROM off_rf_double_left EXCEPT ALL SELECT * FROM on_rf_double_left));
+----
+0
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k AND a.v < b.w GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_rf_double_lt AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k AND a.v < b.w GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_rf_double_lt AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k AND a.v < b.w GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rf_double_lt EXCEPT ALL SELECT * FROM off_rf_double_lt) UNION ALL (SELECT * FROM off_rf_double_lt EXCEPT ALL SELECT * FROM on_rf_double_lt));
+----
+0
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(*) AS n FROM r a JOIN r b ON a.k = b.k AND a.c < b.c AND a.k2 <> b.k2 GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_rf_two AS SELECT a.x AS i, b.x AS j, COUNT(*) AS n FROM r a JOIN r b ON a.k = b.k AND a.c < b.c AND a.k2 <> b.k2 GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_rf_two AS SELECT a.x AS i, b.x AS j, COUNT(*) AS n FROM r a JOIN r b ON a.k = b.k AND a.c < b.c AND a.k2 <> b.k2 GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rf_two EXCEPT ALL SELECT * FROM off_rf_two) UNION ALL (SELECT * FROM off_rf_two EXCEPT ALL SELECT * FROM on_rf_two));
+----
+0
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k AND a.v >= b.w AND a.c < b.y GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_rf_band AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k AND a.v >= b.w AND a.c < b.y GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_rf_band AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k AND a.v >= b.w AND a.c < b.y GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rf_band EXCEPT ALL SELECT * FROM off_rf_band) UNION ALL (SELECT * FROM off_rf_band EXCEPT ALL SELECT * FROM on_rf_band));
+----
+0
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(b.nx) AS m FROM r a LEFT JOIN r b ON a.k = b.k AND a.c <= b.c AND a.dt > b.dt GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_rf_two_left AS SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(b.nx) AS m FROM r a LEFT JOIN r b ON a.k = b.k AND a.c <= b.c AND a.dt > b.dt GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_rf_two_left AS SELECT a.x AS i, b.x AS j, COUNT(*) AS n, COUNT(b.nx) AS m FROM r a LEFT JOIN r b ON a.k = b.k AND a.c <= b.c AND a.dt > b.dt GROUP BY a.x, b.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rf_two_left EXCEPT ALL SELECT * FROM off_rf_two_left) UNION ALL (SELECT * FROM off_rf_two_left EXCEPT ALL SELECT * FROM on_rf_two_left));
+----
+0
+
+query II
+EXPLAIN SELECT a.d AS i, b.d AS j, COUNT(*) AS n, MIN(b.c) AS m FROM r a JOIN r b ON a.k = b.k AND a.nx < b.x AND a.c <> b.c AND a.k2 >= b.k2 GROUP BY a.d, b.d;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_rf_three_null AS SELECT a.d AS i, b.d AS j, COUNT(*) AS n, MIN(b.c) AS m FROM r a JOIN r b ON a.k = b.k AND a.nx < b.x AND a.c <> b.c AND a.k2 >= b.k2 GROUP BY a.d, b.d;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_rf_three_null AS SELECT a.d AS i, b.d AS j, COUNT(*) AS n, MIN(b.c) AS m FROM r a JOIN r b ON a.k = b.k AND a.nx < b.x AND a.c <> b.c AND a.k2 >= b.k2 GROUP BY a.d, b.d;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rf_three_null EXCEPT ALL SELECT * FROM off_rf_three_null) UNION ALL (SELECT * FROM off_rf_three_null EXCEPT ALL SELECT * FROM on_rf_three_null));
+----
+0
+
+query II
+EXPLAIN SELECT a.x AS i, COUNT(*) AS n, SUM(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_os_inner AS SELECT a.x AS i, COUNT(*) AS n, SUM(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_os_inner AS SELECT a.x AS i, COUNT(*) AS n, SUM(a.v * b.w) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_os_inner EXCEPT ALL SELECT * FROM off_os_inner) UNION ALL (SELECT * FROM off_os_inner EXCEPT ALL SELECT * FROM on_os_inner));
+----
+0
+
+query II
+EXPLAIN SELECT b.y AS j, b.k AS k, COUNT(*) AS n, MAX(a.c) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY b.y, b.k;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_os_inner_y AS SELECT b.y AS j, b.k AS k, COUNT(*) AS n, MAX(a.c) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY b.y, b.k;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_os_inner_y AS SELECT b.y AS j, b.k AS k, COUNT(*) AS n, MAX(a.c) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY b.y, b.k;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_os_inner_y EXCEPT ALL SELECT * FROM off_os_inner_y) UNION ALL (SELECT * FROM off_os_inner_y EXCEPT ALL SELECT * FROM on_os_inner_y));
+----
+0
+
+query II
+EXPLAIN SELECT a.x AS i, COUNT(*) AS n, COUNT(b.y) AS m, SUM(b.w) AS s FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 30 GROUP BY a.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_os_left_kept AS SELECT a.x AS i, COUNT(*) AS n, COUNT(b.y) AS m, SUM(b.w) AS s FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 30 GROUP BY a.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_os_left_kept AS SELECT a.x AS i, COUNT(*) AS n, COUNT(b.y) AS m, SUM(b.w) AS s FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 30 GROUP BY a.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_os_left_kept EXCEPT ALL SELECT * FROM off_os_left_kept) UNION ALL (SELECT * FROM off_os_left_kept EXCEPT ALL SELECT * FROM on_os_left_kept));
+----
+0
+
+query II
+EXPLAIN SELECT b.y AS j, COUNT(*) AS n, SUM(a.v) AS s FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 30 GROUP BY b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_os_left_padded AS SELECT b.y AS j, COUNT(*) AS n, SUM(a.v) AS s FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 30 GROUP BY b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_os_left_padded AS SELECT b.y AS j, COUNT(*) AS n, SUM(a.v) AS s FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 30 GROUP BY b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_os_left_padded EXCEPT ALL SELECT * FROM off_os_left_padded) UNION ALL (SELECT * FROM off_os_left_padded EXCEPT ALL SELECT * FROM on_os_left_padded));
+----
+0
+
+statement ok
+CREATE TABLE on_os_cond AS SELECT a.d AS i, COUNT(*) AS n FROM r a JOIN r b ON a.k = b.k AND a.c < b.c GROUP BY a.d;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_os_cond AS SELECT a.d AS i, COUNT(*) AS n FROM r a JOIN r b ON a.k = b.k AND a.c < b.c GROUP BY a.d;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_os_cond EXCEPT ALL SELECT * FROM off_os_cond) UNION ALL (SELECT * FROM off_os_cond EXCEPT ALL SELECT * FROM on_os_cond));
+----
+0
+
+query II
+EXPLAIN SELECT COUNT(*) AS n, SUM(a.v * b.w) AS s, MAX(a.c) AS m FROM r a JOIN s b ON a.k = b.k;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_sc_inner AS SELECT COUNT(*) AS n, SUM(a.v * b.w) AS s, MAX(a.c) AS m FROM r a JOIN s b ON a.k = b.k;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_sc_inner AS SELECT COUNT(*) AS n, SUM(a.v * b.w) AS s, MAX(a.c) AS m FROM r a JOIN s b ON a.k = b.k;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_sc_inner EXCEPT ALL SELECT * FROM off_sc_inner) UNION ALL (SELECT * FROM off_sc_inner EXCEPT ALL SELECT * FROM on_sc_inner));
+----
+0
+
+query II
+EXPLAIN SELECT COUNT(*) AS n, COUNT(b.y) AS m, SUM(b.w) AS s FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 30;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_sc_left AS SELECT COUNT(*) AS n, COUNT(b.y) AS m, SUM(b.w) AS s FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 30;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_sc_left AS SELECT COUNT(*) AS n, COUNT(b.y) AS m, SUM(b.w) AS s FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 30;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_sc_left EXCEPT ALL SELECT * FROM off_sc_left) UNION ALL (SELECT * FROM off_sc_left EXCEPT ALL SELECT * FROM on_sc_left));
+----
+0
+
+statement ok
+CREATE TABLE on_sc_having AS SELECT COUNT(*) AS n FROM r a JOIN s b ON a.k = b.k HAVING COUNT(*) > 1000000000;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_sc_having AS SELECT COUNT(*) AS n FROM r a JOIN s b ON a.k = b.k HAVING COUNT(*) > 1000000000;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_sc_having EXCEPT ALL SELECT * FROM off_sc_having) UNION ALL (SELECT * FROM off_sc_having EXCEPT ALL SELECT * FROM on_sc_having));
+----
+0
+
+statement ok
+CREATE TABLE ea AS SELECT 2 * i AS k, i AS x, 1.5 AS v FROM range(100) t(i);
+
+statement ok
+CREATE TABLE eb AS SELECT 2 * i + 1 AS k, i AS y, 2.0 AS w FROM range(100) t(i);
+
+query II
+EXPLAIN SELECT COUNT(*), SUM(a.v * b.w), MAX(a.x), COUNT(b.y) FROM ea a JOIN eb b ON a.k = b.k;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query IIII
+SELECT COUNT(*), SUM(a.v * b.w), MAX(a.x), COUNT(b.y) FROM ea a JOIN eb b ON a.k = b.k;
+----
+0	NULL	NULL	0
+
+query III
+SELECT COUNT(*), COUNT(b.y), SUM(b.w) FROM ea a LEFT JOIN eb b ON a.k = b.k;
+----
+100	0	NULL
+
+query II
+SELECT a.x % 2 AS i, COUNT(*) FROM ea a JOIN eb b ON a.k = b.k GROUP BY a.x % 2;
+----
+
+statement ok
+CREATE TABLE da AS SELECT i % 50 AS k, i AS x, CAST((i % 7) * 0.25 AS DECIMAL(4, 2)) AS v, CAST(i * 0.125 AS DECIMAL(9, 3)) AS p FROM range(300) t(i);
+
+statement ok
+CREATE TABLE db AS SELECT i % 60 AS k, i % 9 AS y, CAST((i % 5) / 3.0 AS DECIMAL(4, 2)) AS w FROM range(240) t(i);
+
+query II
+EXPLAIN SELECT a.x % 10 AS i, b.y AS j, SUM(a.v * b.w), MAX(a.x), COUNT(b.y) FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_dec AS SELECT a.x % 10 AS i, b.y AS j, SUM(a.v * b.w) AS s, SUM(a.p) AS t, SUM(a.p * b.w) AS u, MAX(a.x) AS m
+  FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+
+statement ok
+CREATE TABLE on_dec_one AS SELECT a.x % 10 AS i, b.y AS j, SUM(a.p) AS s, SUM(a.v * 2) AS t, MIN(b.w) AS m FROM da a JOIN db b ON a.k = b.k
+  GROUP BY a.x % 10, b.y;
+
+statement ok
+CREATE TABLE on_dec_left AS SELECT a.x % 10 AS i, b.y AS j, SUM(a.p * b.w) AS s, COUNT(*) AS n FROM da a LEFT JOIN db b ON a.k = b.k + 20 GROUP BY a.x % 10, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_dec AS SELECT a.x % 10 AS i, b.y AS j, SUM(a.v * b.w) AS s, SUM(a.p) AS t, SUM(a.p * b.w) AS u, MAX(a.x) AS m
+  FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+
+statement ok
+CREATE TABLE off_dec_one AS SELECT a.x % 10 AS i, b.y AS j, SUM(a.p) AS s, SUM(a.v * 2) AS t, MIN(b.w) AS m FROM da a JOIN db b ON a.k = b.k
+  GROUP BY a.x % 10, b.y;
+
+statement ok
+CREATE TABLE off_dec_left AS SELECT a.x % 10 AS i, b.y AS j, SUM(a.p * b.w) AS s, COUNT(*) AS n FROM da a LEFT JOIN db b ON a.k = b.k + 20 GROUP BY a.x % 10, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_dec EXCEPT ALL SELECT * FROM off_dec) UNION ALL (SELECT * FROM off_dec EXCEPT ALL SELECT * FROM on_dec));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_dec_one EXCEPT ALL SELECT * FROM off_dec_one) UNION ALL (SELECT * FROM off_dec_one EXCEPT ALL SELECT * FROM on_dec_one));
+----
+0
+
+query II
+EXPLAIN SELECT a.x % 10 AS i, b.y AS j, SUM(a.p) AS s, MIN(b.w) AS m FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_dec_left EXCEPT ALL SELECT * FROM off_dec_left) UNION ALL (SELECT * FROM off_dec_left EXCEPT ALL SELECT * FROM on_dec_left));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_dec_left WHERE j IS NULL;
+----
+true
+
+query II
+EXPLAIN SELECT a.x % 10 AS i, b.y AS j, SUM(a.p * 2), MAX(b.w) FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x % 10 AS i, b.y AS j, SUM(a.p * (1 - a.v)) FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x % 10 AS i, b.y AS j, SUM(a.p * (1 - a.v) * b.w), COUNT(*) FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_dec_arith AS SELECT a.x % 10 AS i, b.y AS j, SUM(a.p * 2) AS s, MAX(b.w) AS m, SUM(a.p * (1 - a.v)) AS r,
+  SUM(a.p * (1 - a.v) * b.w) AS q FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+
+statement ok
+CREATE TABLE on_dec_rev AS SELECT a.x % 10 AS i, b.y AS j, SUM(a.p * (1 - a.v)) AS r FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_dec_arith AS SELECT a.x % 10 AS i, b.y AS j, SUM(a.p * 2) AS s, MAX(b.w) AS m, SUM(a.p * (1 - a.v)) AS r,
+  SUM(a.p * (1 - a.v) * b.w) AS q FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+
+statement ok
+CREATE TABLE off_dec_rev AS SELECT a.x % 10 AS i, b.y AS j, SUM(a.p * (1 - a.v)) AS r FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_dec_arith EXCEPT ALL SELECT * FROM off_dec_arith) UNION ALL (SELECT * FROM off_dec_arith EXCEPT ALL SELECT * FROM on_dec_arith));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_dec_rev EXCEPT ALL SELECT * FROM off_dec_rev) UNION ALL (SELECT * FROM off_dec_rev EXCEPT ALL SELECT * FROM on_dec_rev));
+----
+0
+
+statement ok
+CREATE TABLE dbig AS SELECT i % 50 AS k, i AS x, CAST(9000000000000000 + i AS DECIMAL(18, 2)) AS g FROM range(300) t(i);
+
+statement error
+SELECT a.x % 10 AS i, b.y AS j, SUM(a.g * 1000) FROM dbig a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+----
+Overflow
+
+query II
+EXPLAIN SELECT a.x % 10 AS i, b.y AS j, AVG(a.v * b.w), MAX(a.x) FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE dn AS SELECT k, y, CASE WHEN y % 4 = 0 THEN NULL ELSE w END AS w FROM db;
+
+query II
+EXPLAIN SELECT a.x % 10 AS i, b.y AS j, AVG(a.p * b.w), AVG(b.w), COUNT(*) FROM da a LEFT JOIN dn b ON a.k = b.k + 20 GROUP BY a.x % 10, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_dec_avg AS SELECT a.x % 10 AS i, b.y AS j, AVG(a.v * b.w) AS s, AVG(a.p) AS t, AVG(a.v) AS v, AVG(a.p * b.w) AS u,
+  MAX(a.x) AS m FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+
+statement ok
+CREATE TABLE on_dec_avg_left AS SELECT a.x % 10 AS i, b.y AS j, AVG(a.p * b.w) AS s, AVG(b.w) AS t, COUNT(*) AS n
+  FROM da a LEFT JOIN dn b ON a.k = b.k + 20 GROUP BY a.x % 10, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_dec_avg AS SELECT a.x % 10 AS i, b.y AS j, AVG(a.v * b.w) AS s, AVG(a.p) AS t, AVG(a.v) AS v, AVG(a.p * b.w) AS u,
+  MAX(a.x) AS m FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+
+statement ok
+CREATE TABLE off_dec_avg_left AS SELECT a.x % 10 AS i, b.y AS j, AVG(a.p * b.w) AS s, AVG(b.w) AS t, COUNT(*) AS n
+  FROM da a LEFT JOIN dn b ON a.k = b.k + 20 GROUP BY a.x % 10, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_dec_avg EXCEPT ALL SELECT * FROM off_dec_avg) UNION ALL (SELECT * FROM off_dec_avg EXCEPT ALL SELECT * FROM on_dec_avg));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_dec_avg_left EXCEPT ALL SELECT * FROM off_dec_avg_left) UNION ALL (SELECT * FROM off_dec_avg_left EXCEPT ALL SELECT * FROM on_dec_avg_left));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_dec_avg_left WHERE j IS NOT NULL AND t IS NULL;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, COUNT(DISTINCT b.y) AS n FROM r a JOIN s b ON a.k = b.k GROUP BY a.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_os_dist AS SELECT a.x AS i, COUNT(DISTINCT b.y) AS n FROM r a JOIN s b ON a.k = b.k GROUP BY a.x;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_os_dist AS SELECT a.x AS i, COUNT(DISTINCT b.y) AS n FROM r a JOIN s b ON a.k = b.k GROUP BY a.x;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_os_dist EXCEPT ALL SELECT * FROM off_os_dist) UNION ALL (SELECT * FROM off_os_dist EXCEPT ALL SELECT * FROM on_os_dist));
+----
+0
+
+statement ok
+CREATE TABLE on_sc_dist AS SELECT COUNT(DISTINCT b.y) AS n, COUNT(*) AS m FROM r a JOIN s b ON a.k = b.k;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_sc_dist AS SELECT COUNT(DISTINCT b.y) AS n, COUNT(*) AS m FROM r a JOIN s b ON a.k = b.k;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_sc_dist EXCEPT ALL SELECT * FROM off_sc_dist) UNION ALL (SELECT * FROM off_sc_dist EXCEPT ALL SELECT * FROM on_sc_dist));
+----
+0
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(*) FILTER (WHERE a.c = 1), SUM(a.v * b.w) FILTER (WHERE b.y % 3 = 0),
+  AVG(a.v) FILTER (WHERE a.c > 1) FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(a.v) FILTER (WHERE b.w IS NULL) FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 3
+  GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM(a.c * b.y) FILTER (WHERE a.c = 1) FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<!REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_flt AS SELECT a.x AS i, b.y AS j, COUNT(*) FILTER (WHERE a.c = 1) AS n, SUM(a.v * b.w) FILTER (WHERE b.y % 3 = 0) AS s,
+  AVG(a.v) FILTER (WHERE a.c > 1) AS g, SUM(a.c) FILTER (WHERE b.y < 50) AS t, MIN(a.c) FILTER (WHERE b.y > 10) AS m,
+  MAX(b.w) FILTER (WHERE a.c = 0) AS u, COUNT(a.nx) FILTER (WHERE b.w > 1) AS c, COUNT(*) AS z
+  FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+CREATE TABLE on_flt_left AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(a.v) FILTER (WHERE b.w IS NULL) AS s,
+  COUNT(*) FILTER (WHERE b.y IS NULL OR b.y = 1) AS c, SUM(a.v * b.w) FILTER (WHERE a.c < 2) AS t,
+  MAX(a.c) FILTER (WHERE b.w > 1) AS m FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 3 GROUP BY a.x, b.y;
+
+statement ok
+CREATE TABLE on_flt_dec AS SELECT a.x % 10 AS i, b.y AS j, AVG(a.p) FILTER (WHERE b.y = 2) AS s, SUM(a.p * b.w) FILTER (WHERE a.x % 3 = 0) AS t,
+  COUNT(*) AS n FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+
+statement ok
+CREATE TABLE on_flt_int AS SELECT a.x AS i, b.y AS j, SUM(a.c * b.y) FILTER (WHERE a.c = 1) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_flt AS SELECT a.x AS i, b.y AS j, COUNT(*) FILTER (WHERE a.c = 1) AS n, SUM(a.v * b.w) FILTER (WHERE b.y % 3 = 0) AS s,
+  AVG(a.v) FILTER (WHERE a.c > 1) AS g, SUM(a.c) FILTER (WHERE b.y < 50) AS t, MIN(a.c) FILTER (WHERE b.y > 10) AS m,
+  MAX(b.w) FILTER (WHERE a.c = 0) AS u, COUNT(a.nx) FILTER (WHERE b.w > 1) AS c, COUNT(*) AS z
+  FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+CREATE TABLE off_flt_left AS SELECT a.x AS i, b.y AS j, COUNT(*) AS n, SUM(a.v) FILTER (WHERE b.w IS NULL) AS s,
+  COUNT(*) FILTER (WHERE b.y IS NULL OR b.y = 1) AS c, SUM(a.v * b.w) FILTER (WHERE a.c < 2) AS t,
+  MAX(a.c) FILTER (WHERE b.w > 1) AS m FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 3 GROUP BY a.x, b.y;
+
+statement ok
+CREATE TABLE off_flt_dec AS SELECT a.x % 10 AS i, b.y AS j, AVG(a.p) FILTER (WHERE b.y = 2) AS s, SUM(a.p * b.w) FILTER (WHERE a.x % 3 = 0) AS t,
+  COUNT(*) AS n FROM da a JOIN db b ON a.k = b.k GROUP BY a.x % 10, b.y;
+
+statement ok
+CREATE TABLE off_flt_int AS SELECT a.x AS i, b.y AS j, SUM(a.c * b.y) FILTER (WHERE a.c = 1) AS s FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_flt EXCEPT ALL SELECT * FROM off_flt) UNION ALL (SELECT * FROM off_flt EXCEPT ALL SELECT * FROM on_flt));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_flt_left EXCEPT ALL SELECT * FROM off_flt_left) UNION ALL (SELECT * FROM off_flt_left EXCEPT ALL SELECT * FROM on_flt_left));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_flt_dec EXCEPT ALL SELECT * FROM off_flt_dec) UNION ALL (SELECT * FROM off_flt_dec EXCEPT ALL SELECT * FROM on_flt_dec));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_flt_int EXCEPT ALL SELECT * FROM off_flt_int) UNION ALL (SELECT * FROM off_flt_int EXCEPT ALL SELECT * FROM on_flt_int));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_flt_left WHERE j IS NULL AND s IS NOT NULL AND c > 0;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.x AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k AND a.c + 1 < b.c GROUP BY a.x, b.x;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.c AS i, b.c AS j, COUNT(*) AS s FROM r a JOIN r b ON a.k = b.k AND a.nx IS DISTINCT FROM b.nx GROUP BY a.c, b.c;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_rfc AS SELECT a.x AS i, b.x AS j, COUNT(*) AS s, SUM(a.v * b.w) AS t FROM r a JOIN r b ON a.k = b.k AND a.c + 1 < b.c
+  GROUP BY a.x, b.x;
+
+statement ok
+CREATE TABLE on_rfd AS SELECT a.c AS i, b.c AS j, COUNT(*) AS s, MIN(a.v) AS m FROM r a JOIN r b ON a.k = b.k AND a.nx IS DISTINCT FROM b.nx
+  GROUP BY a.c, b.c;
+
+statement ok
+CREATE TABLE on_rf_left AS SELECT a.x AS i, b.y AS j, COUNT(*) AS s, COUNT(b.w) AS c FROM r a LEFT JOIN s b ON a.k = b.k
+  AND a.c * 2 < b.y AND a.nx IS DISTINCT FROM b.y GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_rfc AS SELECT a.x AS i, b.x AS j, COUNT(*) AS s, SUM(a.v * b.w) AS t FROM r a JOIN r b ON a.k = b.k AND a.c + 1 < b.c
+  GROUP BY a.x, b.x;
+
+statement ok
+CREATE TABLE off_rfd AS SELECT a.c AS i, b.c AS j, COUNT(*) AS s, MIN(a.v) AS m FROM r a JOIN r b ON a.k = b.k AND a.nx IS DISTINCT FROM b.nx
+  GROUP BY a.c, b.c;
+
+statement ok
+CREATE TABLE off_rf_left AS SELECT a.x AS i, b.y AS j, COUNT(*) AS s, COUNT(b.w) AS c FROM r a LEFT JOIN s b ON a.k = b.k
+  AND a.c * 2 < b.y AND a.nx IS DISTINCT FROM b.y GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rfc EXCEPT ALL SELECT * FROM off_rfc) UNION ALL (SELECT * FROM off_rfc EXCEPT ALL SELECT * FROM on_rfc));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rfd EXCEPT ALL SELECT * FROM off_rfd) UNION ALL (SELECT * FROM off_rfd EXCEPT ALL SELECT * FROM on_rfd));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_rf_left EXCEPT ALL SELECT * FROM off_rf_left) UNION ALL (SELECT * FROM off_rf_left EXCEPT ALL SELECT * FROM on_rf_left));
+----
+0
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM(DISTINCT a.c) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, SUM(DISTINCT a.v) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<!REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_sd AS SELECT a.x AS i, b.y AS j, SUM(DISTINCT a.c) AS m, SUM(DISTINCT b.k) AS u, COUNT(DISTINCT a.c) AS n,
+  SUM(DISTINCT a.nx) AS z FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+CREATE TABLE on_sd_left AS SELECT a.x AS i, b.y AS j, SUM(DISTINCT b.k) AS m, COUNT(*) AS n FROM r a LEFT JOIN s b
+  ON a.k = b.k AND b.y < 40 GROUP BY a.x, b.y;
+
+statement ok
+CREATE TABLE on_sd_dec AS SELECT a.x AS i, b.y AS j, SUM(DISTINCT a.v) AS m, SUM(DISTINCT b.w) AS u, SUM(DISTINCT a.p) AS t
+  FROM da a JOIN db b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_sd AS SELECT a.x AS i, b.y AS j, SUM(DISTINCT a.c) AS m, SUM(DISTINCT b.k) AS u, COUNT(DISTINCT a.c) AS n,
+  SUM(DISTINCT a.nx) AS z FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+CREATE TABLE off_sd_left AS SELECT a.x AS i, b.y AS j, SUM(DISTINCT b.k) AS m, COUNT(*) AS n FROM r a LEFT JOIN s b
+  ON a.k = b.k AND b.y < 40 GROUP BY a.x, b.y;
+
+statement ok
+CREATE TABLE off_sd_dec AS SELECT a.x AS i, b.y AS j, SUM(DISTINCT a.v) AS m, SUM(DISTINCT b.w) AS u, SUM(DISTINCT a.p) AS t
+  FROM da a JOIN db b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_sd EXCEPT ALL SELECT * FROM off_sd) UNION ALL (SELECT * FROM off_sd EXCEPT ALL SELECT * FROM on_sd));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_sd_left EXCEPT ALL SELECT * FROM off_sd_left) UNION ALL (SELECT * FROM off_sd_left EXCEPT ALL SELECT * FROM on_sd_left));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM on_sd_dec EXCEPT ALL SELECT * FROM off_sd_dec) UNION ALL (SELECT * FROM off_sd_dec EXCEPT ALL SELECT * FROM on_sd_dec));
+----
+0
+
+query I
+SELECT count(*) > 0 FROM on_sd_left WHERE j IS NULL AND m IS NULL;
+----
+true
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, var_pop(a.c) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, corr(a.d, b.y) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, var_samp(a.d) AS m, corr(a.d, b.y) AS n FROM r a JOIN s b ON a.k = b.k
+  GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, corr(a.d, b.k) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<!REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, var_pop(a.v) AS m FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<!REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE MACRO st_close(a, b) AS coalesce((a IS NULL AND b IS NULL) OR (isnan(a) AND isnan(b)) OR
+  abs(a - b) <= 1e-9 * greatest(1, abs(b)), false);
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, var_pop(a.c) AS m1, var_samp(a.nx) AS m2, stddev_pop(a.d) AS m3,
+  stddev(b.k) AS m4, covar_pop(a.c, b.y) AS m5, covar_samp(a.nx, b.y) AS m6, corr(a.d, b.y) AS m7, corr(a.c, b.y) AS m8,
+  COUNT(*) AS n FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+query II
+EXPLAIN SELECT a.x AS i, b.y AS j, var_samp(b.k) AS m1, covar_pop(a.c, b.k) AS m2,
+  stddev_pop(a.c) AS m3, COUNT(*) AS n FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 40 GROUP BY a.x, b.y;
+----
+physical_plan	<REGEX>:.*(TESSERA|Tessera).*
+
+statement ok
+CREATE TABLE on_st AS SELECT a.x AS i, b.y AS j, var_pop(a.c) AS m1, var_samp(a.nx) AS m2, stddev_pop(a.d) AS m3,
+  stddev(b.k) AS m4, covar_pop(a.c, b.y) AS m5, covar_samp(a.nx, b.y) AS m6, corr(a.d, b.y) AS m7, corr(a.c, b.y) AS m8,
+  COUNT(*) AS n FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+CREATE TABLE on_st_left AS SELECT a.x AS i, b.y AS j, var_samp(b.k) AS m1, covar_pop(a.c, b.k) AS m2,
+  stddev_pop(a.c) AS m3, COUNT(*) AS n FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 40 GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = false;
+
+statement ok
+CREATE TABLE off_st AS SELECT a.x AS i, b.y AS j, var_pop(a.c) AS m1, var_samp(a.nx) AS m2, stddev_pop(a.d) AS m3,
+  stddev(b.k) AS m4, covar_pop(a.c, b.y) AS m5, covar_samp(a.nx, b.y) AS m6, corr(a.d, b.y) AS m7, corr(a.c, b.y) AS m8,
+  COUNT(*) AS n FROM r a JOIN s b ON a.k = b.k GROUP BY a.x, b.y;
+
+statement ok
+CREATE TABLE off_st_left AS SELECT a.x AS i, b.y AS j, var_samp(b.k) AS m1, covar_pop(a.c, b.k) AS m2,
+  stddev_pop(a.c) AS m3, COUNT(*) AS n FROM r a LEFT JOIN s b ON a.k = b.k AND b.y < 40 GROUP BY a.x, b.y;
+
+statement ok
+SET tessera_enabled = true;
+
+query II
+SELECT (SELECT count(*) FROM on_st) = (SELECT count(*) FROM off_st), count(*) FILTER (WHERE o.n = f.n AND
+  st_close(o.m1, f.m1) AND st_close(o.m2, f.m2) AND st_close(o.m3, f.m3) AND st_close(o.m4, f.m4) AND
+  st_close(o.m5, f.m5) AND st_close(o.m6, f.m6) AND st_close(o.m7, f.m7) AND st_close(o.m8, f.m8)) = count(*)
+  FROM on_st o JOIN off_st f ON o.i IS NOT DISTINCT FROM f.i AND o.j IS NOT DISTINCT FROM f.j;
+----
+true	true
+
+query I
+SELECT count(*) = (SELECT count(*) FROM off_st) FROM on_st o JOIN off_st f ON o.i IS NOT DISTINCT FROM f.i
+  AND o.j IS NOT DISTINCT FROM f.j;
+----
+true
+
+query I
+SELECT count(*) = (SELECT count(*) FROM off_st_left) AND count(*) = (SELECT count(*) FROM on_st_left) AND
+  bool_and(o.n = f.n AND st_close(o.m1, f.m1) AND st_close(o.m2, f.m2) AND st_close(o.m3, f.m3))
+  FROM on_st_left o JOIN off_st_left f ON o.i IS NOT DISTINCT FROM f.i AND o.j IS NOT DISTINCT FROM f.j;
+----
+true
+
+query II
+SELECT count(*) FILTER (WHERE isnan(m8)) > 0, count(*) FILTER (WHERE m2 IS NULL) > 0 FROM on_st;
+----
+true	true
