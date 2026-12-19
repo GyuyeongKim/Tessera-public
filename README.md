@@ -13,6 +13,14 @@
 
 ## News
 
+- **[2026/12]** Tessera 1.5.0 runs many more join-aggregate forms in DuckDB, PostgreSQL, and Spark: `MIN` and `MAX`,
+  `LEFT` and `RIGHT` joins, names of the values looked up in other tables, comparisons between other columns of the
+  two sides, `COUNT(DISTINCT)` of any column of one side and `SUM(DISTINCT)` of its integers, `FILTER (WHERE ...)`,
+  variances and correlations of integer columns, sums and differences of the two sides' columns, weights computed with
+  `CASE` and arithmetic, and queries without `GROUP BY`. DuckDB also runs chains of three and four relations.
+  PostgreSQL now chooses Tessera's plan by its cost, and `SET tessera.enabled` now reaches the plans that a session has
+  cached, such as a SQL function's, which earlier releases kept with the setting of their first use. See
+  [Supported queries](#supported-queries).
 - **[2026/11]** Tessera 1.4.4 fixes four problems. Three showed in 1.4.1 with queries derived from TPC-H, TPC-DS, and
   TPCx-BB, the Join Order Benchmark, and LDBC SNB: with `OMP_PROC_BIND` or `GOMP_CPU_AFFINITY` set, loading Tessera no
   longer leaves DuckDB on one CPU; PostgreSQL plans what runs above Tessera on its own estimate of the groups instead
@@ -179,6 +187,9 @@ one portable build of the sparse path.
 
 ## Supported queries
 
+The planner adapters of DuckDB, PostgreSQL, and Spark take these queries as written, and SQLite runs the counts and
+sums of one or two tables through its table functions ([Engines](#engines)).
+
 - Self-joins and joins of two relations grouped by columns of both sides:
   `SELECT a.x, b.y, COUNT(*) FROM R a JOIN S b ON a.k = b.k GROUP BY a.x, b.y`.
 - Aggregates: `COUNT(*)`, `COUNT` of a column, `SUM`, `AVG`, `MIN`, `MAX`, `COUNT(DISTINCT)` and `SUM(DISTINCT)` of
@@ -216,34 +227,44 @@ one portable build of the sparse path.
 Keys and groups can be integers, strings, dates and timestamps, and, held as their text, decimals, booleans and in
 DuckDB 128-bit and unsigned 64-bit integers. Weights can be integers, summed exactly with the engine's own overflow
 errors, decimals of up to 18 digits together, summed exactly at the engine's scale, floating-point numbers, and an
-integer or a decimal times a float.
+integer or a decimal times a float. `MIN`, `MAX`, and `COUNT(DISTINCT)` also take dates, timestamps, decimals, and
+strings.
 
 <details>
 <summary>SQL spellings that the planner adapters recognize</summary>
 
 DuckDB, PostgreSQL, and Spark recognize:
 
-- comma joins, `JOIN ... ON`, `INNER JOIN`, and `JOIN ... USING (k)`, with the tables and the sides of the equality
-  in either order;
+- comma joins, `JOIN ... ON`, `INNER JOIN`, `LEFT JOIN`, `RIGHT JOIN`, and `JOIN ... USING (k)`, with the tables and
+  the sides of the equality in either order;
 - the pair filter (`a.x < b.x`, `b.x > a.x`, `<=`, `>`, `>=`, `<>`, `!=`, `IS DISTINCT FROM`) in `ON` or in `WHERE`;
 - `GROUP BY` in either order or by position, and the select list in any order;
-- `COUNT(*)`, `COUNT(1)`, `COUNT` of a column, `COUNT(DISTINCT a.k)`, `SUM(a.v * b.v)` in either
-  order, and `AVG`;
+- `COUNT(*)`, `COUNT(1)`, `COUNT` of a column, `COUNT(DISTINCT ...)`, `SUM(a.v * b.v)` in either order, `AVG`,
+  `MIN`, `MAX`, `SUM(DISTINCT ...)`, the statistics (`STDDEV` for `STDDEV_SAMP`), and `FILTER (WHERE ...)` on any of
+  them;
 - `HAVING` over the aggregates and the group columns (`agg >= c` and `agg > c` on a count or a single sum also
   prune), and `ORDER BY` the aggregate, its alias, or its position with `DESC LIMIT n [OFFSET m]`;
 - views over the input tables.
 
 These run as the engine's own plan, with the same result:
 
-- `MIN` and `MAX`, which need another semiring than the matrix engine's multiply and add, outer joins, and a third
-  relation outside DuckDB's last join;
-- in DuckDB, sums that each read one side and no product across the two (`SUM(a.v), SUM(b.v)`), which DuckDB computes
-  below the join;
+- `FULL` joins, anti-joins (`LEFT JOIN ... WHERE b.k IS NULL`), row conditions with `OR`, and other joins of three
+  relations, such as a triangle (`JOIN T c ON c.k = b.x AND c.y = a.x`);
+- arguments that combine the two sides in other ways: three terms or a constant (`MIN(a.c + b.c + 1)`), a product or a
+  quotient of such terms (`SUM((a.v + b.w) * a.c)`, `MIN(a.v / b.w)`), a date plus an integer, a concatenation of
+  strings, `COUNT` or `COUNT(DISTINCT)` of an expression of both sides, and `MAX` of a product of decimals;
+- a `FILTER` that compares the two sides (`FILTER (WHERE a.c < b.y)`);
+- `SUM(DISTINCT)` of floating-point columns, and the statistics of floating-point columns or of a product of the two
+  sides (`VAR_POP(a.c * b.c)`);
+- `SUM` of products of `real` / `FLOAT` columns, which the engines multiply in float32;
 - nondeterministic collations, whose equality is not equality of bytes;
-- in PostgreSQL and Spark, `SUM` of `real` / `float` products, which those engines sum in float32;
+- in DuckDB, aggregates that DuckDB computes below the join by itself, as it does for some sums that each read one side
+  (`SUM(a.v), SUM(b.v)`) and for some groups of one side of an inner join;
 - in PostgreSQL, several different sums (a cosine) and sums over columns that may hold NULLs when an input is a
-  partitioned or inherited table or has its own plan, or when the query holds an aggregate other than `COUNT(*)` beside
-  them (`COUNT(col)` and `AVG` of integers run there when a column may hold NULLs).
+  partitioned or inherited table, or when an input of an outer join has its own plan.
+
+A few forms run in one or two of the engines only, such as a comparison of computed values (`a.c + 1 < b.c`), which
+DuckDB alone takes.
 
 NULLs: group columns may hold NULLs, and so may summed and counted columns. As in SQL, a joined pair adds to a sum only
 when all its factors are non-NULL, a cell without such a pair has a NULL sum, `COUNT(col)` counts the pairs where `col`
@@ -252,11 +273,10 @@ is not NULL, and `AVG` divides by that count. DuckDB does this for floating-poin
 sum over columns that may hold NULLs is a sum of one column or of a product of one column from each input. Under a pair
 filter, it needs a single comparison of two integer group columns, each the only group column of its input and known to
 hold no NULLs (from DuckDB's statistics, a `NOT NULL` constraint, or a non-nullable Spark column). Where a column may
-hold NULLs, these stay with the engine: decimal weights, `AVG` of `float8` and a product of an integer and a `float8`
-column in PostgreSQL, and in Spark `AVG` of integers and integer weights without ANSI mode. The SQLite table functions
-take NULL group keys in mode `'full'` and in `tessera_xty`, leave their rows out with a pair filter, and return an error
-on a NULL value. A DuckDB statement prepared while its group and summed columns held no NULLs returns an error that
-asks to prepare it again if NULLs arrive later.
+hold NULLs, these stay with the engine: decimal weights in PostgreSQL, and in Spark `AVG` of integers and integer
+weights without ANSI mode. The SQLite table functions take NULL group keys in mode `'full'` and in `tessera_xty`, leave
+their rows out with a pair filter, and return an error on a NULL value. A DuckDB statement prepared while its group and
+summed columns held no NULLs returns an error that asks to prepare it again if NULLs arrive later.
 
 Operators: PostgreSQL's adapter recognizes only PostgreSQL's own operators and aggregates, so a user's `*` earlier on
 the search path keeps the engine's plan. A group or key computed from a column must be an expression that cannot raise
@@ -354,10 +374,16 @@ The Makefile uses the `pg_config` on `PATH` or `PG_CONFIG=/path/to/pg_config`. L
 `LOAD 'tessera_pg';`, or for every session with `session_preload_libraries = 'tessera_pg'`.
 `CREATE EXTENSION tessera_pg;` adds `tessera_sim` (integer values) and `tessera_sim_text` (text values).
 
-Settings: `tessera.enabled` (`on`), `tessera.threads` (`0`, the leader and `max_parallel_workers_per_gather` workers
-of one query), `tessera.frontier` (`-1`), `tessera.min_expansion` and `tessera.min_expansion_cross` (`0`; a join whose
-estimated joined rows per input row, from the `ANALYZE` statistics, lie below the limit stays with PostgreSQL), and
-`tessera.trace` (phase times in the server log). The output may use
+The adapter adds Tessera's plan beside PostgreSQL's own, with a cost in the planner's units, and the planner keeps the
+cheaper one. Small joins therefore stay with PostgreSQL.
+
+Settings: `tessera.enabled` (`on`), `tessera.force` (`off`; `on` gives Tessera's plan a cost below every other plan's),
+`tessera.threads` (`0`, the leader and `max_parallel_workers_per_gather` workers of one query), `tessera.frontier`
+(`-1`), `tessera.min_expansion` and `tessera.min_expansion_cross` (`0`; a join whose estimated joined rows per input
+row, from the `ANALYZE` statistics, lie below the limit stays with PostgreSQL), the cost constants
+`tessera.cost_startup`, `tessera.cost_row`, `tessera.cost_pair` and `tessera.cost_group`, and `tessera.trace` (phase
+times in the server log). Changing `tessera.enabled` or `tessera.force` resets the session's cached plans, so prepared
+statements and SQL functions follow the new setting. The output may use
 `work_mem * hash_mem_multiplier` in memory, and the rest goes to the first of `temp_tablespaces` within
 `temp_file_limit`. With `a.x < b.x` on text, Tessera orders the values by the comparison's collation.
 
@@ -410,7 +436,9 @@ $SPARK_HOME/bin/spark-sql --driver-memory 8g --jars spark/tessera-spark.jar \
 Tessera runs in the driver process, and its input and output pass through the driver's memory, 24 bytes per result
 row in the driver's heap, so it is meant for Spark on one machine. Settings: `spark.tessera.enabled` (`true`), `spark.tessera.threads` (`0`, the cores Spark
 gives the driver), `spark.tessera.minExpansion` and `spark.tessera.minExpansionCross` (`0`; with the cost-based
-optimizer's statistics, a join below the limit stays with Spark), and `spark.tessera.verbose`. Overflow under ANSI mode raises Spark's own error. Item similarity is a DataFrame
+optimizer's statistics, a join below the limit stays with Spark), `spark.tessera.joinOrder` (`true`; Spark joins the
+relations in the order written, so with look-up tables Tessera reorders the inner joins below the aggregate into the
+two inputs of the pair join), and `spark.tessera.verbose`. Overflow under ANSI mode raises Spark's own error. Item similarity is a DataFrame
 function, `tessera.spark.TesseraSim.similarity(df, "k", "x", "jaccard", 0.5)`.
 
 </details>
@@ -464,7 +492,14 @@ prints phase times to stderr. The threshold and the top-k limit only prune, so k
 | `tessera_c_set_many`, `tessera_c_add_many`, `tessera_c_next_many` | `COUNT(*)` and several sums of a product of two relations (a handle from `tessera_c_new_cross(0)`) in one pass, one value per sum and row, with an optional pair filter (`0` none, `1` `<`, `2` `<=`, `3` `>`, `4` `>=`, `5` `<>`, codes unlike those of `tessera_c_run`) |
 | `tessera_c_set_many_int`, `tessera_c_add_many2`, `tessera_c_next_many2`, `tessera_c_many_overflow` | Exact integer sums among them, each sum's overflow, and NULL factors: a pair adds to a sum only when neither row marks it NULL, and a sum without such a pair comes back NULL |
 | `tessera_c_set_group_top` | The top values of each group: only the cells that can reach rank `k` of their group come back. The group is column 0 when both orders of a pair are rows (`0`), the column holding the lower or higher key (`1`, `2`), or the cross product's x or y (`3`, `4`) |
-| `tessera_c_set_float_errors`, `tessera_c_set_float_accum`, `tessera_c_float_errors` | Whether a product of two doubles overflowed or underflowed to zero, for an engine that raises an error then. `tessera_c_set_float_accum` adds the overflow of an `AVG`'s running sum (PostgreSQL's `float8_accum`), and a row value `TESSERA_C_ROW_VALUE_OVERFLOW` or `TESSERA_C_ROW_VALUE_UNDERFLOW` marks a row whose own factors did so |
+| `tessera_c_set_many_op`, `tessera_c_set_many_combine` | `MIN` or `MAX` of a sum's values instead of their sum, and a pair's value as the sum or a difference of its two rows' values instead of their product (`MIN(a.v + b.w)`) |
+| `tessera_c_set_many_distinct` | `COUNT(DISTINCT)` or `SUM(DISTINCT)` of one input's column among a cell's pairs |
+| `tessera_c_set_many_dict`, `tessera_c_many_str` | `MIN` and `MAX` of strings, as codes of a dictionary |
+| `tessera_c_set_many_outer`, `tessera_c_set_many_outer_values`, `tessera_c_add_many_null_key` | A left outer join: a row of the first input without a match joins one row of NULLs |
+| `tessera_c_set_many_row_filters`, `tessera_c_add_many_filter` | Up to four comparisons between columns of the two inputs that are no group columns, which every pair must pass |
+| `tessera_c_set_many_row_errors` | Rows whose own values raised an error in the engine, reported once such a row joins |
+| `tessera_c_stat` | `VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, `STDDEV_SAMP`, `COVAR_POP`, `COVAR_SAMP`, or `CORR` of a cell from its exact sums |
+| `tessera_c_set_float_errors`, `tessera_c_set_float_accum`, `tessera_c_set_many_accum`, `tessera_c_float_errors` | Whether a product of two doubles overflowed or underflowed to zero, for an engine that raises an error then. `tessera_c_set_float_accum` adds the overflow of an `AVG`'s running sum (PostgreSQL's `float8_accum`), and a row value `TESSERA_C_ROW_VALUE_OVERFLOW` or `TESSERA_C_ROW_VALUE_UNDERFLOW` marks a row whose own factors did so |
 | `tessera_c_set_sum_limit` | The magnitude above which an integer sum is an error or NULL in the engine: no pruning unless every sum stays below it |
 | `tessera_c_general` | Whether the values come back as doubles (`vd`) rather than integers (`vi`) |
 
@@ -472,7 +507,8 @@ Repeated rows with the same key and value are merged first. Integer weights (`te
 `COUNT(*)` come back as exact integers in `vi` (or in 128 bits when `tessera_c_wide` says so). Double weights come back
 as exact integers when they are integers from 1 to 65,535, and as doubles in `vd` otherwise. `tessera_c_run` returns
 `TESSERA_C_OK`, `TESSERA_C_CANCELLED`, `TESSERA_C_OUT_OF_MEMORY`, `TESSERA_C_SPILL_ERROR`, `TESSERA_C_SPILL_LIMIT`, or
-`TESSERA_C_ERROR`, with the reason in `err`. A query handle runs once.
+`TESSERA_C_ERROR`, with the reason in `err`. A query handle runs once. The interface version is 6 (`libtessera.so.6`,
+`TESSERA_API_VERSION`).
 
 </details>
 
@@ -516,7 +552,7 @@ export TESSERA_COST_MODEL="tdpbuud=...,block_pair=...,sparse_product=...,hl_row_
 ```sh
 make -C tests test
 tests/duckdb.sh build/release/duckdb
-make test                                 # DuckDB's sqllogictest, duckdb_ext/test/sql/tessera.test
+make test                                 # DuckDB's sqllogictest, duckdb_ext/test/sql/*.test
 tests/postgres.sh $HOME/pg18/bin          # after make install; starts a temporary server
 make -C postgres installcheck             # pg_regress against a running server
 tests/sqlite.sh ./sqlite3 sqlite/tessera.so
