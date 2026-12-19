@@ -2317,6 +2317,15 @@ static bool IntBounds(ClientContext &context, const Expression &e, const Input &
 				lo = std::min(std::min(p[0], p[1]), std::min(p[2], p[3]));
 				hi = std::max(std::max(p[0], p[1]), std::max(p[2], p[3]));
 			}
+		} else if ((n == "%" || n == "mod") && ch.size() == 2 &&
+		           ch[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			if (!IntBounds(context, *ch[0], in, l0, h0) || !IntBounds(context, *ch[1], in, l1, h1) || l1 == 0 ||
+			    l1 == -1) {
+				return false;
+			}
+			const __int128 m = (l1 < 0 ? -l1 : l1) - 1;
+			lo = l0 >= 0 ? 0 : std::max(l0, -m);
+			hi = h0 <= 0 ? 0 : std::min(h0, m);
 		} else {
 			return false;
 		}
@@ -2805,8 +2814,20 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 		projs.push_back(LayerOf((*slot)->Cast<LogicalProjection>()));
 		slot = &(*slot)->children[0];
 	}
+	LogicalFilter *above = nullptr;
+	idx_t above_at = 0;
+	if ((*slot)->type == LogicalOperatorType::LOGICAL_FILTER && !(*slot)->HasProjectionMap() &&
+	    (*slot)->children.size() == 1) {
+		above = &(*slot)->Cast<LogicalFilter>();
+		above_at = projs.size();
+		slot = &(*slot)->children[0];
+		while ((*slot)->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			projs.push_back(LayerOf((*slot)->Cast<LogicalProjection>()));
+			slot = &(*slot)->children[0];
+		}
+	}
 	idx_t dist_below = 0;
-	LogicalAggregate *dist = DistinctBelow(slot, projs, dist_below);
+	LogicalAggregate *dist = above ? nullptr : DistinctBelow(slot, projs, dist_below);
 	if ((*slot)->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
 		return Declined(__LINE__);
 	}
@@ -2818,7 +2839,7 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 	    !join.duplicate_eliminated_columns.empty() || join.children.size() != 2 || join.conditions.empty()) {
 		return Declined(__LINE__);
 	}
-	if (outer && dist) {
+	if ((outer && dist) || (above && join.join_type != JoinType::INNER)) {
 		return Declined(__LINE__);
 	}
 	Input gl, gr;
@@ -2869,6 +2890,25 @@ static bool TryTesseraCross(ClientContext &context, unique_ptr<LogicalOperator> 
 	}
 	if (opaque && !any_opaque) {
 		return Declined(__LINE__);
+	}
+	for (idx_t c = 0; above && c < above->expressions.size(); c++) {
+		bool taken = false;
+		for (idx_t s = 0; s < 2 && !taken; s++) {
+			ScanSide &ss = s == 0 ? scan_l : scan_r;
+			if (!ss.get) {
+				continue;
+			}
+			vector<Layer> layers(projs.begin() + above_at, projs.end());
+			layers.insert(layers.end(), ss.layers.begin(), ss.layers.end());
+			auto p = OnScan(*above->expressions[c], layers, 0, *ss.get);
+			if (p && !MayThrow(context, *p, s == 0 ? gl : gr)) {
+				ss.pushed.push_back(shared_ptr<Expression>(p.release()));
+				taken = true;
+			}
+		}
+		if (!taken) {
+			return Declined(__LINE__);
+		}
 	}
 	TesseraPlanInfo info;
 	info.cross = true;

@@ -9,7 +9,7 @@
 
 namespace tessera {
 
-constexpr const char* kVersion = "1.5.0";
+constexpr const char* kVersion = "1.5.1";
 
 struct Csr {
   int32_t n_rows = 0, n_cols = 0;
