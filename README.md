@@ -13,6 +13,10 @@
 
 ## News
 
+- **[2026/12]** Tessera 1.5.1 runs on DuckDB v2.0.1, which DuckDB's community extensions now build for. Under v2.0.1,
+  1.5.0 left two kinds of queries to DuckDB's own plan: groups computed with `%`, which v2.0.1 stores as small
+  integers, and a pair join inside a larger join, where v2.0.1 leaves a filter between the pair join and its
+  aggregate. Only the DuckDB extension changed.
 - **[2026/12]** Tessera 1.5.0 runs many more join-aggregate forms in DuckDB, PostgreSQL, and Spark: `MIN` and `MAX`,
   `LEFT` and `RIGHT` joins, names of the values looked up in other tables, comparisons between other columns of the
   two sides, `COUNT(DISTINCT)` of any column of one side and `SUM(DISTINCT)` of its integers, `FILTER (WHERE ...)`,
@@ -121,7 +125,7 @@ linear algebra (54.3 s against 2.9 s on the news articles). Release 1.1.1 reruns
 |---|---|---|
 | SQLite in Python | [`sqlite-tessera`](https://pypi.org/project/sqlite-tessera/) on PyPI | `pip install sqlite-tessera` |
 | SQLite | `tessera-sqlite-<version>-<platform>.tar.gz` on the [releases page](https://github.com/GyuyeongKim/Tessera-public/releases) | `.load ./tessera` in the shell |
-| Spark | `io.github.gyuyeongkim:tessera-spark_2.13` on Maven Central | `--packages io.github.gyuyeongkim:tessera-spark_2.13:1.4.4` |
+| Spark | `io.github.gyuyeongkim:tessera-spark_2.13` on Maven Central | `--packages io.github.gyuyeongkim:tessera-spark_2.13:1.5.1` |
 | PostgreSQL | [`tessera_pg`](https://pgxn.org/dist/tessera_pg/) on PGXN | `pgxn install tessera_pg` |
 | DuckDB | [`tessera`](https://duckdb.org/community_extensions/extensions/tessera.html) in the community extensions | `INSTALL tessera FROM community; LOAD tessera;` |
 
