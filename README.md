@@ -13,34 +13,20 @@
 
 ## News
 
-- **[2026/12]** Tessera 1.5.1 runs on DuckDB v2.0.1, which DuckDB's community extensions now build for. Under v2.0.1,
-  1.5.0 left two kinds of queries to DuckDB's own plan: groups computed with `%`, which v2.0.1 stores as small
-  integers, and a pair join inside a larger join, where v2.0.1 leaves a filter between the pair join and its
-  aggregate. Only the DuckDB extension changed.
-- **[2026/12]** Tessera 1.5.0 runs many more join-aggregate forms in DuckDB, PostgreSQL, and Spark: `MIN` and `MAX`,
-  `LEFT` and `RIGHT` joins, names of the values looked up in other tables, comparisons between other columns of the
-  two sides, `COUNT(DISTINCT)` of any column of one side and `SUM(DISTINCT)` of its integers, `FILTER (WHERE ...)`,
-  variances and correlations of integer columns, sums and differences of the two sides' columns, weights computed with
-  `CASE` and arithmetic, and queries without `GROUP BY`. DuckDB also runs chains of three and four relations.
-  PostgreSQL now chooses Tessera's plan by its cost, and `SET tessera.enabled` now reaches the plans that a session has
-  cached, such as a SQL function's, which earlier releases kept with the setting of their first use. See
-  [Supported queries](#supported-queries).
-- **[2026/11]** Tessera 1.4.4 fixes four problems. Three showed in 1.4.1 with queries derived from TPC-H, TPC-DS, and
-  TPCx-BB, the Join Order Benchmark, and LDBC SNB: with `OMP_PROC_BIND` or `GOMP_CPU_AFFINITY` set, loading Tessera no
-  longer leaves DuckDB on one CPU; PostgreSQL plans what runs above Tessera on its own estimate of the groups instead
-  of one row; and Spark builds Tessera's matrix with all its threads, which halves the time of a pair count derived
-  from TPCx-BB Q29. The fourth: on a CPU without AVX-512, code outside Tessera's AVX-512 and AMX paths no longer runs
-  their copies of standard library functions, which stopped DuckDB with Tessera linked in, and could stop a library
-  loaded after Tessera's SQLite or PostgreSQL module, with an illegal instruction.
-- **[2026/11]** Tessera 1.4.1 sums and counts columns that hold NULLs as SQL does, in DuckDB, PostgreSQL, and Spark, so
-  a cosine over a pandas DataFrame, a CSV file, or Parquet files read by Spark runs in Tessera. It also runs on pandas
-  DataFrames and on Parquet and CSV files at DuckDB's default settings, keeps the top values of each group inside the
-  operator (`RANK() ... <= k`), and computes a cosine or a Pearson correlation in one pass. See
-  [Supported queries](#supported-queries).
-- **[2026/11]** Tessera 1.3.0 runs many more join-aggregate forms: `<>` and `IS DISTINCT FROM` between the two sides,
-  `COUNT(DISTINCT k)`, `AVG`, keys and groups of several columns or computed from a column, NULL groups, filters on
-  the inputs, and date, timestamp, and decimal columns. PostgreSQL and Spark now prune with `HAVING` and
-  `ORDER BY ... LIMIT` too. See [Supported queries](#supported-queries).
+- **[2026/12]** [Tessera 1.5.1](https://github.com/GyuyeongKim/Tessera-public/releases/tag/v1.5.1) runs on DuckDB
+  v2.0.1, which the community extensions now build for.
+- **[2026/12]** [Tessera 1.5.0](https://github.com/GyuyeongKim/Tessera-public/releases/tag/v1.5.0) adds `MIN` and
+  `MAX`, `LEFT` and `RIGHT` joins, `COUNT(DISTINCT)`, `FILTER (WHERE ...)`, variances and correlations, names looked
+  up in other tables, and, in DuckDB, chains of three and four relations. See [Supported queries](#supported-queries).
+- **[2026/11]** [Tessera 1.4.4](https://github.com/GyuyeongKim/Tessera-public/releases/tag/v1.4.4) fixes DuckDB
+  running on one CPU when OpenMP binding is set, PostgreSQL's estimate of the groups, Spark's thread use, and an
+  illegal instruction on CPUs without AVX-512.
+- **[2026/11]** [Tessera 1.4.1](https://github.com/GyuyeongKim/Tessera-public/releases/tag/v1.4.1) handles NULLs as
+  SQL does, runs on pandas DataFrames and on Parquet and CSV files, and keeps the top values of each group inside the
+  operator.
+- **[2026/11]** [Tessera 1.3.0](https://github.com/GyuyeongKim/Tessera-public/releases/tag/v1.3.0) adds `<>` between
+  the two sides, `COUNT(DISTINCT k)`, `AVG`, keys and groups of several columns, filters on the inputs, and date,
+  timestamp, and decimal columns.
 - **[2026/11]** Tessera is a [DuckDB community extension](https://duckdb.org/community_extensions/extensions/tessera.html):
   `INSTALL tessera FROM community; LOAD tessera;`
 - **[2026/10]** The paper is on [arXiv](https://arxiv.org/abs/2610.40620).
@@ -174,7 +160,7 @@ same row count and sum, and the `Run Time` lines show the time of each.
 | Component | Needs | Tested with |
 |---|---|---|
 | Core library | Linux on x86-64 with AVX2 or newer (x86-64-v3) or on arm64, GCC or Clang with OpenMP, make | Ubuntu 24.04, GCC 13.3 (x86-64); LLVM 23 with libomp (arm64) |
-| DuckDB | git, CMake, Ninja | DuckDB v2.0.0 (pinned submodules) |
+| DuckDB | git, CMake, Ninja | DuckDB v2.0.0 (pinned submodules) and v2.0.1 |
 | PostgreSQL | PostgreSQL 18 with `pg_config` and server headers | PostgreSQL 18.6 |
 | SQLite | SQLite amalgamation, a shell that can load extensions | SQLite 3.54.1 and 3.37.2 |
 | Spark | Spark 4, JDK, Scala 2.13 compiler | Spark 4.2.0, JDK 21, Scala 2.13.18 |
@@ -314,6 +300,8 @@ The build runs from the repository root, as DuckDB's extension template does. It
 linked in and a loadable extension under `build/release/extension/tessera/`. In the plan, Tessera appears as
 `Tessera`. To load the extension into an official DuckDB v2.0.0 (`duckdb -unsigned`, then `LOAD 'path'`), build with
 `DUCKDB_VERSION=v2.0.0 GEN=ninja make release`, since DuckDB loads only extensions stamped with its own version.
+For DuckDB v2.0.1, check out `v2.0.1` in `duckdb` and `v2.0-cyanoptera` in `extension-ci-tools` first, and set
+`DUCKDB_VERSION=v2.0.1`.
 
 On macOS, install LLVM's OpenMP runtime and point the compiler at it:
 
